@@ -277,6 +277,7 @@ import hook_breaker_ac10a0
 
 import comfy.memory_management
 import comfy.model_patcher
+from comfy import weight_gds
 
 
 def dynamic_vram_supported():
@@ -320,6 +321,12 @@ if args.enable_dynamic_vram or (enables_dynamic_vram() and dynamic_vram_supporte
             logging.info("DynamicVRAM support detected and enabled")
         else:
             logging.warning("No working comfy-aimdo install detected. DynamicVRAM support disabled. Falling back to legacy ModelPatcher. VRAM estimates may be unreliable especially on Windows")
+
+
+if args.gds_weight_file:
+    if not comfy.memory_management.aimdo_enabled or not comfy.model_management.is_nvidia() or sys.platform != "linux":
+        raise SystemExit("--gds-weight-file requires Linux, NVIDIA CUDA and DynamicVRAM.")
+    weight_gds.check_paths(args.gds_weight_file, args.gds_reader_lib)
 
 
 def cuda_malloc_warning():
@@ -381,7 +388,8 @@ def prompt_worker(q, server_instance, asset_manager):
 
                 asset_manager.pause_background_scan()
                 background_scan_paused = True
-                e.execute(item[2], prompt_id, extra_data, item[4])
+                with weight_gds.prompt_reader(args.gds_weight_file, args.gds_reader_lib):
+                    e.execute(item[2], prompt_id, extra_data, item[4])
 
                 need_gc = True
 

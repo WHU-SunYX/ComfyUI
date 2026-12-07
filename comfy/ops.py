@@ -228,8 +228,9 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
         xfer_source = [ s.weight, s.bias ]
         fast_disk = s._pin_state["fast_disk"]
         subset = "weights-fast" if fast_disk else "weights"
-        pin = comfy.pinned_memory.get_pin(s, subset=subset)
-        if pin is None and not fast_disk:
+        gds_weights = comfy.memory_management.can_read_weight_group_with_gds(xfer_source, device)
+        pin = None if gds_weights else comfy.pinned_memory.get_pin(s, subset=subset)
+        if pin is None and not fast_disk and not gds_weights:
             loaded_pin = comfy.pinned_memory.get_pin(s, subset="weights-loaded")
             if loaded_pin is not None or signature is not None:
                 subset = "weights-loaded"
@@ -276,7 +277,10 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
             cast_maybe_lowvram_patch(source, pin, offload_stream, xfer_dest2=dest)
 
         if not isinstance(s, WritableWeight) or s.read_before_write:
-            handle_pin(s, pin, xfer_source, xfer_dest, subset=subset, size=dest_size)
+            if gds_weights:
+                cast_maybe_lowvram_patch(xfer_source, None, offload_stream, xfer_dest2=xfer_dest)
+            else:
+                handle_pin(s, pin, xfer_source, xfer_dest, subset=subset, size=dest_size)
 
         for param_key in ("weight", "bias"):
             lowvram_source = getattr(s, param_key + "_lowvram_function", None)

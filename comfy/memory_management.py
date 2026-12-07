@@ -5,6 +5,7 @@ import torch
 from typing import NamedTuple
 
 import comfy_aimdo.host_buffer
+from comfy import weight_gds
 from comfy.quant_ops import QuantizedTensor, ck
 
 
@@ -35,6 +36,31 @@ def write_tensor_file_slice(tensor, source, stream=None):
             raise ValueError("Tensor file writes require a CPU or CUDA source")
 
 
+def _complete_tensor_file_slice(tensor, storage):
+    info = getattr(storage, "_comfy_tensor_file_slice", None)
+    if (info is not None and info.file_ref is not None and tensor.storage_offset() == 0
+            and tensor.is_contiguous() and tensor.numel() * tensor.element_size() == info.size):
+        return info
+    return None
+
+
+def can_read_weight_group_with_gds(tensors, device):
+    reader = weight_gds.current_reader()
+    if reader is None or device.type != "cuda":
+        return False
+    found = False
+    for tensor in tensors:
+        if tensor is None:
+            continue
+        if isinstance(tensor, QuantizedTensor):
+            return False
+        storage = tensor.untyped_storage()
+        if not reader.matches(storage) or _complete_tensor_file_slice(tensor, storage) is None:
+            return False
+        found = True
+    return found
+
+
 def read_tensor_file_slice_into(tensor, destination, stream=None, destination2=None):
 
     if isinstance(tensor, QuantizedTensor):
@@ -53,7 +79,8 @@ def read_tensor_file_slice_into(tensor, destination, stream=None, destination2=N
             destination2._params = dataclasses.replace(destination2._params, orig_dtype=dst_orig_dtype)
         return True
 
-    info = getattr(tensor.untyped_storage(), "_comfy_tensor_file_slice", None)
+    storage = tensor.untyped_storage()
+    info = _complete_tensor_file_slice(tensor, storage)
     if info is None:
         return False
 
@@ -62,19 +89,19 @@ def read_tensor_file_slice_into(tensor, destination, stream=None, destination2=N
         destination = None
 
     file_obj = info.file_ref
-    if (file_obj is None
-            or (destination is None and destination2 is None)
+    if ((destination is None and destination2 is None)
             or (destination is not None and (destination.device.type != "cpu" or destination.numel() * destination.element_size() < info.size))
-            or (destination2 is not None and (destination2.device.type == "cpu" or destination2.numel() * destination2.element_size() < info.size))
-            or tensor.numel() * tensor.element_size() != info.size
-            or tensor.storage_offset() != 0
-            or not tensor.is_contiguous()):
+            or (destination2 is not None and (destination2.device.type == "cpu" or destination2.numel() * destination2.element_size() < info.size))):
         return False
 
     if info.size == 0:
         return True
 
     if destination is None:
+        reader = weight_gds.current_reader()
+        if reader is not None and destination2.device.type == "cuda" and reader.matches(storage):
+            reader.read(info, destination2, stream)
+            return True
         stream_ptr = getattr(stream, "cuda_stream", 0) if stream is not None else 0
         comfy_aimdo.host_buffer.read_file_to_device(file_obj, info.offset, info.size,
                                                     stream_ptr, destination2.data_ptr(),
