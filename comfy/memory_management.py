@@ -44,21 +44,28 @@ def _complete_tensor_file_slice(tensor, storage):
     return None
 
 
-def can_read_weight_group_with_gds(tensors, device):
+def gds_weight_group_slices(tensors, device):
     reader = weight_gds.current_reader()
     if reader is None or device.type != "cuda":
-        return False
-    found = False
+        return ()
+    slices = []
     for tensor in tensors:
         if tensor is None:
             continue
         if isinstance(tensor, QuantizedTensor):
-            return False
+            return ()
         storage = tensor.untyped_storage()
-        if not reader.matches(storage) or _complete_tensor_file_slice(tensor, storage) is None:
-            return False
-        found = True
-    return found
+        if not reader.matches(storage):
+            return ()
+        info = _complete_tensor_file_slice(tensor, storage)
+        if info is None:
+            return ()
+        slices.append(info)
+    return slices
+
+
+def can_read_weight_group_with_gds(tensors, device):
+    return bool(gds_weight_group_slices(tensors, device))
 
 
 def read_tensor_file_slice_into(tensor, destination, stream=None, destination2=None):

@@ -1,6 +1,7 @@
 import ctypes
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
@@ -23,18 +24,22 @@ def _library_path(library):
     return Path(__file__).with_name("libcomfy_weight_gds.so")
 
 
-def check_paths(weight_file, library, double_buffer):
+def check_paths(weight_file, library, double_buffer, block_prefetch_mib=0):
     if not Path(weight_file).is_file():
         raise SystemExit(f"GDS weight file does not exist: {weight_file}")
     library = _library_path(library)
     if not library.is_file():
         raise SystemExit(f"GDS library does not exist: {library}. Build it with comfy/build_weight_gds.sh.")
     try:
-        _load_library(library)
+        lib = _load_library(library)
+        if block_prefetch_mib:
+            _bind_prefetch(lib, library)
     except (OSError, RuntimeError) as e:
         raise SystemExit(str(e)) from e
     logging.info("GDS enabled for %s, double_buffer=%s (CUDA graphs disabled)",
                  os.path.realpath(weight_file), double_buffer)
+    if block_prefetch_mib:
+        logging.info("GDS DiT block lookahead enabled with a %d MiB GPU buffer", block_prefetch_mib)
 
 
 class _ReadCounts(ctypes.Structure):
@@ -42,6 +47,204 @@ class _ReadCounts(ctypes.Structure):
                 ("eof_host_bytes", ctypes.c_uint64), ("cuda_waits", ctypes.c_uint64),
                 ("cufile_seconds", ctypes.c_double), ("d2d_cuda_seconds", ctypes.c_double),
                 ("cuda_wait_seconds", ctypes.c_double)]
+
+
+class _PrefetchRange(ctypes.Structure):
+    _fields_ = [("file_offset", ctypes.c_int64), ("bytes", ctypes.c_size_t), ("buffer_offset", ctypes.c_size_t)]
+
+
+def _bind_prefetch(lib, library):
+    # Optional symbols extend ABI 2 without changing its existing entry points.
+    try:
+        allocate = lib.comfy_gds_allocate_prefetch
+        prefetch = lib.comfy_gds_prefetch
+        copy = lib.comfy_gds_copy_prefetched
+        release = lib.comfy_gds_release_prefetch
+    except AttributeError as e:
+        raise RuntimeError(f"GDS library has no DiT block prefetch support: {library}. Rebuild it with comfy/build_weight_gds.sh.") from e
+    allocate.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
+    allocate.restype = ctypes.c_int
+    prefetch.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PrefetchRange), ctypes.c_size_t,
+                         ctypes.POINTER(_ReadCounts), ctypes.c_char_p, ctypes.c_size_t]
+    prefetch.restype = ctypes.c_int
+    copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p,
+                     ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+    copy.restype = ctypes.c_int
+    release.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+    release.restype = ctypes.c_int
+
+
+def _plan_prefetch(slices, capacity, file_size):
+    ranges = []
+    offsets = {}
+    alignment = 4096
+    aligned_end = file_size // alignment * alignment
+    used = 0
+    for info in sorted(slices, key=lambda info: (info.offset, info.size)):
+        key = info.offset, info.size
+        if key in offsets or info.offset < 0 or info.size <= 0 or info.offset + info.size > aligned_end:
+            continue
+        start = info.offset // alignment * alignment
+        end = (info.offset + info.size + alignment - 1) // alignment * alignment
+        if ranges and start <= ranges[-1].file_offset + ranges[-1].bytes:
+            last = ranges[-1]
+            extra = max(0, end - last.file_offset - last.bytes)
+            if used + extra > capacity:
+                continue
+            offsets[key] = last.buffer_offset + info.offset - last.file_offset
+            last.bytes += extra
+        else:
+            extra = end - start
+            if used + extra > capacity:
+                continue
+            ranges.append(_PrefetchRange(start, extra, used))
+            offsets[key] = used + info.offset - start
+        used += extra
+    return (_PrefetchRange * len(ranges))(*ranges), offsets
+
+
+class _BlockPrefetch:
+    def __init__(self, reader, capacity):
+        self.reader = reader
+        self.capacity = capacity
+        self.executor = None
+        self.disabled = False
+        self.allocated = False
+        self.job = None
+        self.block = None
+        self.offsets = {}
+        self.consuming = False
+        self.copy_streams = set()
+        self.reuse_events = []
+        self.counts = _ReadCounts()
+        self.blocks_queued = 0
+        self.tensors_used = 0
+        self.bytes_used = 0
+        self.consumer_wait_seconds = 0.0
+        self.buffer_wait_seconds = 0.0
+
+    def available(self):
+        if self.disabled:
+            return False
+        if self.job is not None:
+            if not self.job.done():
+                return False
+            self.job.result()
+            self.job = None
+        return True
+
+    def schedule(self, block, slices, device):
+        reader = self.reader
+        fd = reader.source_fd(slices[0])
+        ranges, offsets = _plan_prefetch(slices, self.capacity, reader.file_stat.st_size)
+        if not ranges:
+            return
+        if not self.allocated:
+            with torch.cuda.device(device):
+                reader.ensure_open(fd, device)
+                _bind_prefetch(reader.lib, reader.library)
+                status = reader.lib.comfy_gds_allocate_prefetch(reader.handle, self.capacity, reader.error, len(reader.error))
+            if status < 0:
+                raise RuntimeError(f"GDS DiT block buffer setup failed: {reader.error.value.decode(errors='replace')}")
+            if status > 0:
+                self.disabled = True
+                logging.warning("GDS %d MiB DiT block buffer unavailable, using demand reads: %s",
+                                self.capacity >> 20, reader.error.value.decode(errors="replace"))
+                return
+            self.allocated = True
+            if self.executor is None:
+                self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gds-dit")
+        elif device != reader.device:
+            raise RuntimeError("GDS block prefetch requires one CUDA device per prompt.")
+        self.job = self.executor.submit(self._read_block, ranges, self.reuse_events)
+        self.reuse_events = []
+        self.block = block
+        self.offsets = offsets
+        self.blocks_queued += 1
+
+    def _read_block(self, ranges, events):
+        reader = self.reader
+        error = ctypes.create_string_buffer(512)
+        with torch.cuda.device(reader.device):
+            start = perf_counter()
+            for event in events:
+                event.synchronize()
+            self.buffer_wait_seconds += perf_counter() - start
+            status = reader.lib.comfy_gds_prefetch(reader.handle, ranges, len(ranges), ctypes.byref(self.counts), error, len(error))
+        if status:
+            raise RuntimeError(f"GDS DiT block prefetch failed for {reader.path}: {error.value.decode(errors='replace')}")
+
+    @contextmanager
+    def consume(self, block):
+        if self.block is not block:
+            yield
+            return
+        self.consuming = True
+        try:
+            yield
+        finally:
+            self.consuming = False
+            self.block = None
+            self.offsets.clear()
+            for stream in self.copy_streams:
+                event = torch.cuda.Event(blocking=True)
+                event.record(stream)
+                self.reuse_events.append(event)
+            self.copy_streams.clear()
+
+    def copy(self, info, destination, stream):
+        if not self.consuming:
+            return False
+        offset = self.offsets.get((info.offset, info.size))
+        if offset is None:
+            return False
+        if self.job is not None:
+            start = perf_counter()
+            self.job.result()
+            self.consumer_wait_seconds += perf_counter() - start
+            self.job = None
+        self.copy_streams.add(stream)
+        reader = self.reader
+        status = reader.lib.comfy_gds_copy_prefetched(reader.handle, offset, info.size, destination.data_ptr(),
+                                                     stream.cuda_stream, reader.error, len(reader.error))
+        if status:
+            raise RuntimeError(f"GDS DiT block copy failed at offset {info.offset}: {reader.error.value.decode(errors='replace')}")
+        self.tensors_used += 1
+        self.bytes_used += info.size
+        return True
+
+    def finish(self, release_buffer):
+        job, self.job = self.job, None
+        reader = self.reader
+        try:
+            if job is not None:
+                job.result()
+        finally:
+            # Any use of the block buffer recorded before teardown must outlive its copies.
+            with torch.cuda.device(reader.device):
+                for stream in self.copy_streams:
+                    stream.synchronize()
+                for event in self.reuse_events:
+                    event.synchronize()
+                if release_buffer and self.allocated:
+                    status = reader.lib.comfy_gds_release_prefetch(reader.handle, reader.error, len(reader.error))
+                    if status:
+                        raise RuntimeError(f"GDS DiT block buffer cleanup failed: {reader.error.value.decode(errors='replace')}")
+                    self.allocated = False
+            self.copy_streams.clear()
+            self.reuse_events.clear()
+            self.block = None
+            self.offsets.clear()
+
+    def close(self):
+        if self.executor is not None:
+            self.executor.shutdown(wait=True)
+        logging.info("GDS block prefetch: buffer_mib=%d queued=%d hit_tensors=%d hit_bytes=%d cufile_reads=%d cufile_bytes=%d "
+                     "cufile_seconds=%.3f consumer_wait_seconds=%.3f buffer_wait_seconds=%.3f",
+                     self.capacity >> 20 if self.executor is not None else 0,
+                     self.blocks_queued, self.tensors_used, self.bytes_used, self.counts.cufile_reads,
+                     self.counts.cufile_bytes, self.counts.cufile_seconds, self.consumer_wait_seconds,
+                     self.buffer_wait_seconds)
 
 
 @lru_cache(maxsize=1)
@@ -63,7 +266,7 @@ def _load_library(library):
 
 
 class _WeightReader:
-    def __init__(self, path, library, double_buffer):
+    def __init__(self, path, library, double_buffer, block_prefetch_mib=0):
         self.path = os.path.realpath(path)
         self.library = _library_path(library)
         self.double_buffer = double_buffer
@@ -75,6 +278,7 @@ class _WeightReader:
         self.tensors = 0
         self.bytes = 0
         self.seconds = 0.0
+        self.block_prefetch = _BlockPrefetch(self, block_prefetch_mib << 20) if block_prefetch_mib else None
 
     def matches(self, storage):
         return getattr(storage, "_comfy_source_path", None) == self.path
@@ -88,34 +292,46 @@ class _WeightReader:
         self.handle = handle
         self.device = device
 
-    def read(self, info, destination, stream):
-        start = perf_counter()
+    def source_fd(self, info):
         fd = info.file_ref if isinstance(info.file_ref, int) else info.file_ref.fileno()
         if self.file_stat is None:
             self.file_stat = os.stat(self.path)
         if not os.path.samestat(os.fstat(fd), self.file_stat):
             raise RuntimeError(f"GDS weight file changed since it was mapped: {self.path}")
+        return fd
+
+    def ensure_open(self, fd, device):
+        if self.handle is None:
+            self._open(fd, device)
+        if device != self.device:
+            raise RuntimeError("GDS weight reads require one CUDA device per prompt.")
+
+    def read(self, info, destination, stream):
+        start = perf_counter()
+        fd = self.source_fd(info)
         with torch.cuda.device(destination.device):
-            if self.handle is None:
-                self._open(fd, destination.device)
-            if destination.device != self.device:
-                raise RuntimeError("GDS weight reads require one CUDA device per prompt.")
+            self.ensure_open(fd, destination.device)
             stream = torch.cuda.current_stream(destination.device) if stream is None else stream
-            status = self.lib.comfy_gds_read(self.handle, info.offset, info.size, destination.data_ptr(),
-                                            stream.cuda_stream, self.error, len(self.error))
-        if status:
-            raise RuntimeError(f"GDS read failed at offset {info.offset} in {self.path}: {self.error.value.decode(errors='replace')}")
+            if self.block_prefetch is None or not self.block_prefetch.copy(info, destination, stream):
+                status = self.lib.comfy_gds_read(self.handle, info.offset, info.size, destination.data_ptr(),
+                                                stream.cuda_stream, self.error, len(self.error))
+                if status:
+                    raise RuntimeError(f"GDS read failed at offset {info.offset} in {self.path}: {self.error.value.decode(errors='replace')}")
         self.tensors += 1
         self.bytes += info.size
         self.seconds += perf_counter() - start
 
-    def finish(self):
+    def finish(self, release_block_buffer=False):
         if self.handle is None:
             return
-        with torch.cuda.device(self.device):
-            status = self.lib.comfy_gds_finish(self.handle, ctypes.byref(self.counts), self.error, len(self.error))
-        if status:
-            raise RuntimeError(f"GDS copy completion failed for {self.path}: {self.error.value.decode(errors='replace')}")
+        try:
+            if self.block_prefetch is not None:
+                self.block_prefetch.finish(release_block_buffer)
+        finally:
+            with torch.cuda.device(self.device):
+                status = self.lib.comfy_gds_finish(self.handle, ctypes.byref(self.counts), self.error, len(self.error))
+            if status:
+                raise RuntimeError(f"GDS copy completion failed for {self.path}: {self.error.value.decode(errors='replace')}")
 
     def close(self):
         if self.handle is not None:
@@ -124,9 +340,13 @@ class _WeightReader:
             except RuntimeError:
                 logging.exception("Failed to drain GDS weight copies at prompt teardown")
             finally:
+                if self.block_prefetch is not None:
+                    self.block_prefetch.close()
                 with torch.cuda.device(self.device):
                     self.lib.comfy_gds_close(self.handle)
                 self.handle = None
+        elif self.block_prefetch is not None:
+            self.block_prefetch.close()
         logging.info("GDS weight reads: tensors=%d payload_bytes=%d cufile_reads=%d cufile_bytes=%d eof_host_bytes=%d seconds=%.3f",
                      self.tensors, self.bytes, self.counts.cufile_reads, self.counts.cufile_bytes,
                      self.counts.eof_host_bytes, self.seconds)
@@ -136,11 +356,11 @@ class _WeightReader:
 
 
 @contextmanager
-def prompt_reader(weight_file, library, double_buffer=False):
+def prompt_reader(weight_file, library, double_buffer=False, block_prefetch_mib=0):
     if weight_file is None:
         yield
         return
-    reader = _WeightReader(weight_file, library, double_buffer)
+    reader = _WeightReader(weight_file, library, double_buffer, block_prefetch_mib)
     token = _reader.set(reader)
     try:
         yield

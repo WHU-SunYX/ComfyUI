@@ -2,6 +2,7 @@ import logging
 import threading
 import warnings
 import weakref
+from contextlib import nullcontext
 
 import comfy_kitchen as ck
 import torch
@@ -150,6 +151,33 @@ def pin_modules(comfy_modules, device, dtype=None):
             s._v_weight = s._v_weight.optimize_for_gemv(comfy_aimdo.torch.aimdo_to_tensor(s._v, device))
     return offload_stream, fully_faulted
 
+
+def _schedule_gds_block(block_prefetch, block, device):
+    if not block_prefetch.available():
+        return
+    slices = []
+    residency = {}
+    page_size = 32 << 20  # DynamicVRAM VBAR page size
+    for s in block.modules():
+        if not hasattr(s, "_v") or isinstance(s, comfy.ops.WritableWeight):
+            continue
+        if s._v_signature is not None:
+            vbar, address, size = s._v
+            if vbar not in residency:
+                residency[vbar] = vbar.get_residency()
+            pages = residency[vbar]
+            offset = address - vbar.base_addr
+            first = offset // page_size
+            stop = (offset + size + page_size - 1) // page_size
+            # A hint only. Demand loading still checks the native generation signature.
+            if stop <= len(pages) and all(page & 1 for page in pages[first:stop]):
+                continue
+        slices.extend(comfy.memory_management.gds_weight_group_slices((s.weight, s.bias), device))
+    if slices:
+        with pause_malloc_graph() if not block_prefetch.allocated else nullcontext():
+            block_prefetch.schedule(block, slices, device)
+
+
 def cleanup_prefetched_modules(module, comfy_modules):
     # Always drop the _prefetch marker, even if unpinning fails: a stale marker makes cast_bias_weight
     # skip the fresh cast and read the old transfer state. Clean up every module, then raise the first error.
@@ -204,10 +232,10 @@ def cleanup_prefetch_queues():
     PREFETCH_QUEUES = []
     first_error = None
     reader = weight_gds.current_reader()
-    if reader is not None and reader.double_buffer:
+    if reader is not None and (reader.double_buffer or reader.block_prefetch is not None):
         try:
             # Drain pending copies before dropping any prefetched weight destinations.
-            reader.finish()
+            reader.finish(release_block_buffer=True)
         except Exception as e:
             first_error = e
     try:
@@ -237,7 +265,7 @@ def cleanup_prefetch_queues():
     if first_error is not None:
         raise first_error
 
-def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_graph=False, generator=None, malloc_scope=None):
+def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_graph=False, generator=None, malloc_scope=None, gds_block_lookahead=False):
     malloc_graph = MALLOC_GRAPHS.get(threading.get_ident())
     if malloc_graph is not None and not malloc_graph._comfy_active:
         malloc_graph = None
@@ -294,6 +322,8 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
     fully_faulted = False
     prefetch = queue[0]
     if prefetch is not None:
+        reader = weight_gds.current_reader() if gds_block_lookahead else None
+        block_prefetch = None if reader is None else reader.block_prefetch
         comfy_modules = []
         prefetch_modules = prefetch if isinstance(prefetch, (list, tuple)) else (prefetch,)
         for root in prefetch_modules:
@@ -303,8 +333,11 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
 
         # Keep partially pinned groups reachable if pinning raises.
         queue[0] = (None, (module, comfy_modules))
-        offload_stream, fully_faulted = pin_modules(comfy_modules, device, dtype)
+        with block_prefetch.consume(prefetch) if block_prefetch is not None else nullcontext():
+            offload_stream, fully_faulted = pin_modules(comfy_modules, device, dtype)
         queue[0] = (offload_stream, (module, comfy_modules))
+        if block_prefetch is not None and queue[1] is not None:
+            _schedule_gds_block(block_prefetch, queue[1], device)
 
     if core is not None:
         if enable_graph and fully_faulted and module in GRAPH_WARMED_MODULES:

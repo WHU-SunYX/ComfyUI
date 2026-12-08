@@ -35,6 +35,16 @@ struct ReadCounts {
     double cuda_wait_seconds;
 };
 
+struct PrefetchRange {
+    int64_t file_offset;
+    size_t bytes;
+    size_t buffer_offset;
+};
+
+struct PrefetchUnavailable : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct StagingSlot {
     void *buffer = nullptr;
     cudaEvent_t copy_start = nullptr;
@@ -61,6 +71,10 @@ public:
 
     ~Reader() {
         drain_after_error();
+        if (prefetch_buffer_) {
+            cuFileBufDeregister(prefetch_buffer_);
+            cudaFree(prefetch_buffer_);
+        }
         for (auto &slot : slots_) {
             if (slot.registered) {
                 cuFileBufDeregister(slot.buffer);
@@ -153,21 +167,7 @@ public:
             const auto io_bytes = (prefix + payload + block_bytes - 1) / block_bytes * block_bytes;
             auto &slot = slots_[next_slot_];
             finish_copy(slot);
-            const auto read_start = Clock::now();
-            const auto got = cuFileRead(handle_, slot.buffer, io_bytes, start, 0);
-            const int read_errno = errno;
-            counts_.cufile_seconds += seconds_since(read_start);
-            if (got == -1) {
-                throw std::system_error(read_errno, std::generic_category(), "cuFileRead");
-            }
-            if (got < 0) {
-                throw std::runtime_error(std::string("cuFileRead: ") + CUFILE_ERRSTR(static_cast<int>(got)));
-            }
-            if (static_cast<size_t>(got) != io_bytes) {
-                throw std::runtime_error("Short cuFileRead: got " + std::to_string(got) + " of " + std::to_string(io_bytes) + " bytes");
-            }
-            ++counts_.cufile_reads;
-            counts_.cufile_bytes += io_bytes;
+            read_direct(slot.buffer, start, io_bytes, 0, counts_);
             const auto *payload_start = static_cast<const unsigned char *>(slot.buffer) + prefix;
             check_cuda(cudaEventRecord(slot.copy_start, stream), "record GDS copy start");
             const auto copied = cudaMemcpyAsync(output, payload_start, payload, cudaMemcpyDeviceToDevice, stream);
@@ -196,6 +196,65 @@ public:
         }
     }
 
+    void allocate_prefetch(size_t bytes) {
+        if (prefetch_buffer_ || !bytes || bytes % block_bytes) {
+            throw std::runtime_error("Invalid GDS block buffer allocation");
+        }
+        void *buffer = nullptr;
+        const auto allocation = cudaMalloc(&buffer, bytes);
+        if (allocation == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            throw PrefetchUnavailable("not enough GPU memory for the GDS block buffer");
+        }
+        check_cuda(allocation, "allocate CUDA GDS block buffer");
+        const auto status = cuFileBufRegister(buffer, bytes, 0);
+        if (status.err != CU_FILE_SUCCESS) {
+            check_cuda(cudaFree(buffer), "release unregistered GDS block buffer");
+            throw PrefetchUnavailable(std::string("register GDS block buffer: ") + CUFILE_ERRSTR(status.err));
+        }
+        prefetch_buffer_ = buffer;
+        prefetch_bytes_ = bytes;
+    }
+
+    void prefetch(const PrefetchRange *ranges, size_t count, ReadCounts &counts) const {
+        const int64_t aligned_end = file_size_ - file_size_ % block_bytes;
+        for (size_t i = 0; i < count; ++i) {
+            const auto &range = ranges[i];
+            if (!prefetch_buffer_ || range.file_offset < 0 || range.file_offset > aligned_end ||
+                    range.file_offset % block_bytes || range.buffer_offset % block_bytes ||
+                    !range.bytes || range.bytes % block_bytes ||
+                    range.bytes > static_cast<size_t>(aligned_end - range.file_offset) ||
+                    range.buffer_offset > prefetch_bytes_ || range.bytes > prefetch_bytes_ - range.buffer_offset) {
+                throw std::runtime_error("GDS block prefetch range is invalid or out of bounds");
+            }
+            for (size_t done = 0; done < range.bytes;) {
+                const size_t chunk = std::min(staging_bytes, range.bytes - done);
+                read_direct(prefetch_buffer_, range.file_offset + static_cast<int64_t>(done),
+                            chunk, range.buffer_offset + done, counts);
+                done += chunk;
+            }
+        }
+    }
+
+    void copy_prefetched(size_t offset, size_t bytes, void *target, cudaStream_t stream) const {
+        if (!prefetch_buffer_ || offset > prefetch_bytes_ || bytes > prefetch_bytes_ - offset) {
+            throw std::runtime_error("GDS block copy is out of bounds");
+        }
+        const auto *source = static_cast<const unsigned char *>(prefetch_buffer_) + offset;
+        check_cuda(cudaMemcpyAsync(target, source, bytes, cudaMemcpyDeviceToDevice, stream), "copy prefetched GDS weight");
+    }
+
+    void release_prefetch() {
+        if (!prefetch_buffer_) {
+            return;
+        }
+        check_cufile(cuFileBufDeregister(prefetch_buffer_), "deregister GDS block buffer");
+        auto *buffer = prefetch_buffer_;
+        prefetch_buffer_ = nullptr;
+        prefetch_bytes_ = 0;
+        check_cuda(cudaFree(buffer), "release GDS block buffer");
+    }
+
     void finish() {
         for (auto &slot : slots_) {
             finish_copy(slot);
@@ -214,6 +273,24 @@ public:
     const ReadCounts &counts() const { return counts_; }
 
 private:
+    void read_direct(void *buffer, int64_t offset, size_t bytes, size_t buffer_offset, ReadCounts &counts) const {
+        const auto start = Clock::now();
+        const auto got = cuFileRead(handle_, buffer, bytes, offset, static_cast<off_t>(buffer_offset));
+        const int read_errno = errno;
+        counts.cufile_seconds += seconds_since(start);
+        if (got == -1) {
+            throw std::system_error(read_errno, std::generic_category(), "cuFileRead");
+        }
+        if (got < 0) {
+            throw std::runtime_error(std::string("cuFileRead: ") + CUFILE_ERRSTR(static_cast<int>(got)));
+        }
+        if (static_cast<size_t>(got) != bytes) {
+            throw std::runtime_error("Short cuFileRead: got " + std::to_string(got) + " of " + std::to_string(bytes) + " bytes");
+        }
+        ++counts.cufile_reads;
+        counts.cufile_bytes += bytes;
+    }
+
     void wait_stream(cudaStream_t stream) {
         const auto start = Clock::now();
         const auto status = cudaStreamSynchronize(stream);
@@ -265,6 +342,8 @@ private:
     int64_t file_size_ = 0;
     CUfileHandle_t handle_ = nullptr;
     bool owns_driver_ = false;
+    void *prefetch_buffer_ = nullptr;
+    size_t prefetch_bytes_ = 0;
     std::array<StagingSlot, 2> slots_;
     const size_t slot_count_;
     size_t next_slot_ = 0;
@@ -315,4 +394,49 @@ extern "C" int comfy_gds_finish(void *reader, ReadCounts *counts, char *error, s
 
 extern "C" void comfy_gds_close(void *reader) {
     delete static_cast<Reader *>(reader);
+}
+
+extern "C" int comfy_gds_allocate_prefetch(void *reader, size_t bytes, char *error, size_t error_bytes) {
+    try {
+        static_cast<Reader *>(reader)->allocate_prefetch(bytes);
+        return 0;
+    } catch (const PrefetchUnavailable &e) {
+        std::snprintf(error, error_bytes, "%s", e.what());
+        return 1;
+    } catch (const std::exception &e) {
+        std::snprintf(error, error_bytes, "%s", e.what());
+        return -1;
+    }
+}
+
+extern "C" int comfy_gds_prefetch(void *reader, const PrefetchRange *ranges, size_t count,
+                                  ReadCounts *counts, char *error, size_t error_bytes) {
+    try {
+        static_cast<Reader *>(reader)->prefetch(ranges, count, *counts);
+        return 0;
+    } catch (const std::exception &e) {
+        std::snprintf(error, error_bytes, "%s", e.what());
+        return -1;
+    }
+}
+
+extern "C" int comfy_gds_copy_prefetched(void *reader, size_t offset, size_t bytes, void *target, void *stream,
+                                         char *error, size_t error_bytes) {
+    try {
+        static_cast<Reader *>(reader)->copy_prefetched(offset, bytes, target, static_cast<cudaStream_t>(stream));
+        return 0;
+    } catch (const std::exception &e) {
+        std::snprintf(error, error_bytes, "%s", e.what());
+        return -1;
+    }
+}
+
+extern "C" int comfy_gds_release_prefetch(void *reader, char *error, size_t error_bytes) {
+    try {
+        static_cast<Reader *>(reader)->release_prefetch();
+        return 0;
+    } catch (const std::exception &e) {
+        std::snprintf(error, error_bytes, "%s", e.what());
+        return -1;
+    }
 }
