@@ -14,6 +14,7 @@ import comfy.memory_management
 import comfy.model_management
 import comfy.ops
 from comfy.quant_ops import QuantizedTensor
+from comfy import weight_gds
 
 PREFETCH_QUEUES = []
 GRAPH_WARMED_MODULES = weakref.WeakSet()
@@ -202,10 +203,18 @@ def cleanup_prefetch_queues():
     # Reset before walking so a failing entry can't leave stale queues behind for every later node.
     PREFETCH_QUEUES = []
     first_error = None
+    reader = weight_gds.current_reader()
+    if reader is not None and reader.double_buffer:
+        try:
+            # Drain pending copies before dropping any prefetched weight destinations.
+            reader.finish()
+        except Exception as e:
+            first_error = e
     try:
         cleanup_malloc_graph()
     except Exception as e:
-        first_error = e
+        if first_error is None:
+            first_error = e
     for queue in queues:
         # Only the head can have been pinned, as (offload_stream, (module, comfy_modules)). Later
         # entries, and a head that was not reached yet, still hold the raw module or module group.

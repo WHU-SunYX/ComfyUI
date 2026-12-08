@@ -326,7 +326,7 @@ if args.enable_dynamic_vram or (enables_dynamic_vram() and dynamic_vram_supporte
 if args.gds_weight_file:
     if not comfy.memory_management.aimdo_enabled or not comfy.model_management.is_nvidia() or sys.platform != "linux":
         raise SystemExit("--gds-weight-file requires Linux, NVIDIA CUDA and DynamicVRAM.")
-    weight_gds.check_paths(args.gds_weight_file, args.gds_reader_lib)
+    weight_gds.check_paths(args.gds_weight_file, args.gds_reader_lib, args.gds_double_buffer)
 
 
 def cuda_malloc_warning():
@@ -388,7 +388,7 @@ def prompt_worker(q, server_instance, asset_manager):
 
                 asset_manager.pause_background_scan()
                 background_scan_paused = True
-                with weight_gds.prompt_reader(args.gds_weight_file, args.gds_reader_lib):
+                with weight_gds.prompt_reader(args.gds_weight_file, args.gds_reader_lib, args.gds_double_buffer):
                     e.execute(item[2], prompt_id, extra_data, item[4])
 
                 need_gc = True

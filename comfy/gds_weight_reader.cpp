@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
@@ -18,11 +19,28 @@ namespace {
 
 constexpr size_t block_bytes = 4096;
 constexpr size_t staging_bytes = 16 * 1024 * 1024;
+using Clock = std::chrono::steady_clock;
+
+double seconds_since(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now() - start).count();
+}
 
 struct ReadCounts {
     uint64_t cufile_reads;
     uint64_t cufile_bytes;
     uint64_t eof_host_bytes;
+    uint64_t cuda_waits;
+    double cufile_seconds;
+    double d2d_cuda_seconds;
+    double cuda_wait_seconds;
+};
+
+struct StagingSlot {
+    void *buffer = nullptr;
+    cudaEvent_t copy_start = nullptr;
+    cudaEvent_t copy_done = nullptr;
+    bool registered = false;
+    bool pending = false;
 };
 
 void check_cuda(cudaError_t result, const char *operation) {
@@ -39,12 +57,23 @@ void check_cufile(CUfileError_t result, const char *operation) {
 
 class Reader {
 public:
+    explicit Reader(bool double_buffer) : slot_count_(double_buffer ? 2 : 1) {}
+
     ~Reader() {
-        if (registered_) {
-            cuFileBufDeregister(staging_);
-        }
-        if (staging_) {
-            cudaFree(staging_);
+        drain_after_error();
+        for (auto &slot : slots_) {
+            if (slot.registered) {
+                cuFileBufDeregister(slot.buffer);
+            }
+            if (slot.copy_start) {
+                cudaEventDestroy(slot.copy_start);
+            }
+            if (slot.copy_done) {
+                cudaEventDestroy(slot.copy_done);
+            }
+            if (slot.buffer) {
+                cudaFree(slot.buffer);
+            }
         }
         if (handle_) {
             cuFileHandleDeregister(handle_);
@@ -100,12 +129,17 @@ public:
         desc.type = CU_FILE_HANDLE_TYPE_OPAQUE_FD;
         desc.handle.fd = direct_fd_;
         check_cufile(cuFileHandleRegister(&handle_, &desc), "cuFileHandleRegister");
-        check_cuda(cudaMalloc(&staging_, staging_bytes), "allocate CUDA GDS staging buffer");
-        check_cufile(cuFileBufRegister(staging_, staging_bytes, 0), "cuFileBufRegister");
-        registered_ = true;
+        for (size_t i = 0; i < slot_count_; ++i) {
+            auto &slot = slots_[i];
+            check_cuda(cudaMalloc(&slot.buffer, staging_bytes), "allocate CUDA GDS staging buffer");
+            check_cufile(cuFileBufRegister(slot.buffer, staging_bytes, 0), "cuFileBufRegister");
+            slot.registered = true;
+            check_cuda(cudaEventCreate(&slot.copy_start), "create GDS copy start event");
+            check_cuda(cudaEventCreateWithFlags(&slot.copy_done, cudaEventBlockingSync), "create GDS copy completion event");
+        }
     }
 
-    void read(int64_t offset, size_t bytes, void *target, cudaStream_t stream, ReadCounts &counts) {
+    void read(int64_t offset, size_t bytes, void *target, cudaStream_t stream) {
         if (offset < 0 || offset > file_size_ || bytes > static_cast<size_t>(file_size_ - offset)) {
             throw std::runtime_error("Weight slice extends outside its originating file");
         }
@@ -117,9 +151,14 @@ public:
             const auto window = std::min(staging_bytes, static_cast<size_t>(aligned_end - start));
             const auto payload = std::min(bytes, window - prefix);
             const auto io_bytes = (prefix + payload + block_bytes - 1) / block_bytes * block_bytes;
-            const auto got = cuFileRead(handle_, staging_, io_bytes, start, 0);
+            auto &slot = slots_[next_slot_];
+            finish_copy(slot);
+            const auto read_start = Clock::now();
+            const auto got = cuFileRead(handle_, slot.buffer, io_bytes, start, 0);
+            const int read_errno = errno;
+            counts_.cufile_seconds += seconds_since(read_start);
             if (got == -1) {
-                throw std::system_error(errno, std::generic_category(), "cuFileRead");
+                throw std::system_error(read_errno, std::generic_category(), "cuFileRead");
             }
             if (got < 0) {
                 throw std::runtime_error(std::string("cuFileRead: ") + CUFILE_ERRSTR(static_cast<int>(got)));
@@ -127,22 +166,80 @@ public:
             if (static_cast<size_t>(got) != io_bytes) {
                 throw std::runtime_error("Short cuFileRead: got " + std::to_string(got) + " of " + std::to_string(io_bytes) + " bytes");
             }
-            ++counts.cufile_reads;
-            counts.cufile_bytes += io_bytes;
-            const auto *payload_start = static_cast<const unsigned char *>(staging_) + prefix;
-            check_cuda(cudaMemcpyAsync(output, payload_start, payload, cudaMemcpyDeviceToDevice, stream), "copy GDS payload to weight");
-            check_cuda(cudaStreamSynchronize(stream), "finish GDS weight copy");
+            ++counts_.cufile_reads;
+            counts_.cufile_bytes += io_bytes;
+            const auto *payload_start = static_cast<const unsigned char *>(slot.buffer) + prefix;
+            check_cuda(cudaEventRecord(slot.copy_start, stream), "record GDS copy start");
+            const auto copied = cudaMemcpyAsync(output, payload_start, payload, cudaMemcpyDeviceToDevice, stream);
+            if (copied != cudaSuccess) {
+                cudaStreamSynchronize(stream);
+                check_cuda(copied, "copy GDS payload to weight");
+            }
+            const auto recorded = cudaEventRecord(slot.copy_done, stream);
+            if (recorded != cudaSuccess) {
+                cudaStreamSynchronize(stream);
+                check_cuda(recorded, "record GDS copy completion");
+            }
+            slot.pending = true;
+            if (slot_count_ == 1) {
+                wait_stream(stream);
+                finish_copy(slot);
+            }
+            next_slot_ = (next_slot_ + 1) % slot_count_;
             bytes -= payload;
             offset += payload;
             output += payload;
         }
         if (bytes) {
             read_tail(offset, bytes, output, stream);
-            counts.eof_host_bytes += bytes;
+            counts_.eof_host_bytes += bytes;
         }
     }
 
+    void finish() {
+        for (auto &slot : slots_) {
+            finish_copy(slot);
+        }
+    }
+
+    void drain_after_error() noexcept {
+        for (auto &slot : slots_) {
+            if (slot.pending) {
+                cudaEventSynchronize(slot.copy_done);
+                slot.pending = false;
+            }
+        }
+    }
+
+    const ReadCounts &counts() const { return counts_; }
+
 private:
+    void wait_stream(cudaStream_t stream) {
+        const auto start = Clock::now();
+        const auto status = cudaStreamSynchronize(stream);
+        ++counts_.cuda_waits;
+        counts_.cuda_wait_seconds += seconds_since(start);
+        check_cuda(status, "finish GDS weight copy");
+    }
+
+    void finish_copy(StagingSlot &slot) {
+        if (!slot.pending) {
+            return;
+        }
+        auto status = cudaEventQuery(slot.copy_done);
+        if (status == cudaErrorNotReady) {
+            const auto start = Clock::now();
+            status = cudaEventSynchronize(slot.copy_done);
+            ++counts_.cuda_waits;
+            counts_.cuda_wait_seconds += seconds_since(start);
+        }
+        check_cuda(status, "wait for GDS staging slot");
+        slot.pending = false;
+        float milliseconds = 0;
+        check_cuda(cudaEventElapsedTime(&milliseconds, slot.copy_start, slot.copy_done), "time GDS weight copy");
+        counts_.d2d_cuda_seconds += milliseconds / 1000.0;
+    }
+
     void read_tail(int64_t offset, size_t bytes, unsigned char *output, cudaStream_t stream) {
         std::array<unsigned char, block_bytes> tail;
         size_t done = 0;
@@ -160,23 +257,27 @@ private:
             done += got;
         }
         check_cuda(cudaMemcpyAsync(output, tail.data(), bytes, cudaMemcpyHostToDevice, stream), "copy partial EOF block");
-        check_cuda(cudaStreamSynchronize(stream), "finish partial EOF copy");
+        wait_stream(stream);
     }
 
     int direct_fd_ = -1;
     int tail_fd_ = -1;
     int64_t file_size_ = 0;
     CUfileHandle_t handle_ = nullptr;
-    void *staging_ = nullptr;
     bool owns_driver_ = false;
-    bool registered_ = false;
+    std::array<StagingSlot, 2> slots_;
+    const size_t slot_count_;
+    size_t next_slot_ = 0;
+    ReadCounts counts_ {};
 };
 
 } // namespace
 
-extern "C" void *comfy_gds_open(int source_fd, char *error, size_t error_bytes) {
+extern "C" int comfy_gds_abi_version() { return 2; }
+
+extern "C" void *comfy_gds_open(int source_fd, int double_buffer, char *error, size_t error_bytes) {
     try {
-        auto reader = std::make_unique<Reader>();
+        auto reader = std::make_unique<Reader>(double_buffer != 0);
         reader->open_file(source_fd);
         return reader.release();
     } catch (const std::exception &e) {
@@ -186,14 +287,30 @@ extern "C" void *comfy_gds_open(int source_fd, char *error, size_t error_bytes) 
 }
 
 extern "C" int comfy_gds_read(void *reader, int64_t offset, size_t bytes, void *target, void *stream,
-                             ReadCounts *counts, char *error, size_t error_bytes) {
+                             char *error, size_t error_bytes) {
+    auto &gds = *static_cast<Reader *>(reader);
     try {
-        static_cast<Reader *>(reader)->read(offset, bytes, target, static_cast<cudaStream_t>(stream), *counts);
+        gds.read(offset, bytes, target, static_cast<cudaStream_t>(stream));
         return 0;
     } catch (const std::exception &e) {
+        gds.drain_after_error();
         std::snprintf(error, error_bytes, "%s", e.what());
         return -1;
     }
+}
+
+extern "C" int comfy_gds_finish(void *reader, ReadCounts *counts, char *error, size_t error_bytes) {
+    auto &gds = *static_cast<Reader *>(reader);
+    int status = 0;
+    try {
+        gds.finish();
+    } catch (const std::exception &e) {
+        gds.drain_after_error();
+        std::snprintf(error, error_bytes, "%s", e.what());
+        status = -1;
+    }
+    *counts = gds.counts();
+    return status;
 }
 
 extern "C" void comfy_gds_close(void *reader) {

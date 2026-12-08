@@ -183,8 +183,9 @@ parser.add_argument("--disable-dynamic-vram", action="store_true", help="Disable
 parser.add_argument("--enable-dynamic-vram", action="store_true", help="Enable dynamic VRAM on systems where it's not enabled by default.")
 parser.add_argument("--fast-disk", action="store_true", help="Force disk-backed dynamic loading and offload over unpinned RAM. Can be faster for users with fast NVME disks.")
 parser.add_argument("--disable-fast-disk", action="store_true", help="Disable disk-backed dynamic loading and offload over unpinned RAM. Overrides --fast-disk.")
-parser.add_argument("--gds-weight-file", metavar="FILE", help="Read eligible DynamicVRAM weights from this safetensors file with synchronous GPUDirect Storage on Linux CUDA.")
+parser.add_argument("--gds-weight-file", metavar="FILE", help="Read eligible DynamicVRAM weights from this safetensors file with GPUDirect Storage on Linux CUDA.")
 parser.add_argument("--gds-reader-lib", metavar="FILE", help="Path to the native GDS weight reader library.")
+parser.add_argument("--gds-double-buffer", action="store_true", help="Use two GPU staging slots for GDS reads and overlap storage reads with CUDA copies.")
 parser.add_argument("--disable-cuda-graphs", action="store_true", help="Disable CUDA graphs.")
 parser.add_argument("--disable-comfy-compiler", action="store_true", help="Disable the Comfy model compiler, including its CUDA graph subfeature.")
 parser.add_argument("--assert-graph-breaks", action="store_true", help="Fail on Comfy model compiler graph breaks.")
@@ -299,6 +300,8 @@ if args.high_ram:
 
 if args.gds_weight_file:
     args.disable_cuda_graphs = True
+elif args.gds_double_buffer:
+    parser.error("--gds-double-buffer requires --gds-weight-file")
 
 if args.windows_standalone_build:
     args.auto_launch = True
