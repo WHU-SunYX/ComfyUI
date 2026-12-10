@@ -4,6 +4,7 @@ from enum import Enum
 import logging
 
 from comfy import model_management
+from comfy.cli_args import args
 from comfy.utils import ProgressBar
 from .ldm.models.autoencoder import AutoencoderKL, AutoencodingEngine
 from .ldm.cascade.stage_a import StageA
@@ -408,6 +409,12 @@ class CLIP:
                         pbar.update(1)
                     model_management.throw_exception_if_processing_interrupted()
             all_hooks.reset()
+        if (args.h3_release_clip_vram and all_cond_pooled
+                and isinstance(self.cond_stage_model, comfy.text_encoders.minimax.MiniMaxH3TEModel)
+                and self.patcher.is_dynamic() and model_management.is_device_cuda(self.patcher.load_device)):
+            released = self.patcher.release_weight_pages()
+            remaining = self.patcher.loaded_size()
+            logging.info("MiniMax H3 CLIP VRAM release: freed=%.1f MiB, resident=%.1f MiB", released / (1024 ** 2), remaining / (1024 ** 2))
         return all_cond_pooled
 
     def encode_from_tokens(self, tokens, return_pooled=False, return_dict=False):

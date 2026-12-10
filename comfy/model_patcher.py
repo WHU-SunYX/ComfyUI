@@ -1902,6 +1902,17 @@ class ModelPatcherDynamic(ModelPatcher):
         vbar = self._vbar_get()
         return (vbar.loaded_size() if vbar is not None else 0) + self.model.model_loaded_weight_memory
 
+    def release_weight_pages(self):
+        vbar = self._vbar_get()
+        if vbar is None:
+            return 0
+        resident = vbar.loaded_size()
+        if not resident:
+            return 0
+        with comfy.model_management.cuda_device_context(self.load_device):
+            # Aimdo synchronizes CUDA before unmapping idle pages.
+            return vbar.free_memory(resident)
+
     #Pinning is deferred to ops time. Assert against this API to avoid pin leaks.
 
     def pin_weight_to_device(self, key):
