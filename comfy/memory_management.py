@@ -68,12 +68,13 @@ def can_read_weight_group_with_gds(tensors, device):
     return bool(gds_weight_group_slices(tensors, device))
 
 
-def read_tensor_file_slice_into(tensor, destination, stream=None, destination2=None):
+def read_tensor_file_slice_into(tensor, destination, stream=None, destination2=None, *, mark_cold=False):
 
     if isinstance(tensor, QuantizedTensor):
         if not read_tensor_file_slice_into(tensor._qdata,
                                            destination._qdata if destination is not None else None, stream=stream,
-                                           destination2=(destination2._qdata if destination2 is not None else None)):
+                                           destination2=(destination2._qdata if destination2 is not None else None),
+                                           mark_cold=mark_cold):
             return False
 
         if destination is not None:
@@ -113,7 +114,7 @@ def read_tensor_file_slice_into(tensor, destination, stream=None, destination2=N
         comfy_aimdo.host_buffer.read_file_to_device(file_obj, info.offset, info.size,
                                                     stream_ptr, destination2.data_ptr(),
                                                     destination2.device.index,
-                                                    mark_cold=False)
+                                                    mark_cold=mark_cold)
         return True
 
     hostbuf = getattr(destination.untyped_storage(), "_comfy_hostbuf", None)

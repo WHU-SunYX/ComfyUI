@@ -214,6 +214,7 @@ parser.add_argument("--clip-host-buffer-mib", type=int, metavar="MiB", help="Lim
 
 parser.add_argument("--mmap-torch-files", action="store_true", help="Use mmap when loading ckpt/pt files.")
 parser.add_argument("--disable-mmap", action="store_true", help="Don't use mmap when loading safetensors.")
+parser.add_argument("--clip-drop-weight-page-cache", action="store_true", help="On Linux, advise eviction of file pages after streaming CLIP weights with DynamicVRAM.")
 
 parser.add_argument("--dont-print-server", action="store_true", help="Don't print server output.")
 parser.add_argument("--disable-product-tips", action="store_true", help="Hide console tips about new products from Comfy-Org. Same as setting the env var COMFYUI_DISABLE_PRODUCT_TIPS=1.")

@@ -23,6 +23,7 @@ import contextlib
 import inspect
 import logging
 import math
+import sys
 import time
 import uuid
 import weakref
@@ -1831,6 +1832,7 @@ class ModelPatcherDynamic(ModelPatcher):
                 "failed": False,
                 "active": False,
                 "current_prompt": False,
+                "mark_weight_reads_cold": False,
             }
 
     def is_dynamic(self):
@@ -1995,6 +1997,11 @@ class ModelPatcherDynamic(ModelPatcher):
                 pin_state["hostbufs_initialized"] = True
             pin_state["failed"] = False
             pin_state["active"] = True
+            mark_cold = (self.is_clip and sys.platform == "linux"
+                         and comfy.model_management.args.clip_drop_weight_page_cache)
+            if mark_cold and not pin_state["mark_weight_reads_cold"]:
+                logging.info("CLIP weight page-cache eviction enabled for %s on %s", self.model.__class__.__name__, self.load_device)
+            pin_state["mark_weight_reads_cold"] = mark_cold
             if vbar is not None:
                 vbar.prioritize()
 
