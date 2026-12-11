@@ -40,6 +40,7 @@ import comfy.ops
 import comfy.patcher_extension
 import comfy.utils
 import comfy_aimdo.host_buffer
+from comfy.cli_args import args
 from comfy.comfy_types import UnetWrapperFunction
 from comfy.configurable import ConfigurableModule
 from comfy.internal_logging import detail
@@ -1826,6 +1827,7 @@ class ModelPatcherDynamic(ModelPatcher):
                 "fast_disk": self.fast_disk,
                 "writable": self.model.comfy_writable,
                 "hostbufs_initialized": False,
+                "host_buffer_limit": None,
                 "failed": False,
                 "active": False,
                 "current_prompt": False,
@@ -1978,12 +1980,18 @@ class ModelPatcherDynamic(ModelPatcher):
             pin_state = self.model.dynamic_pins[self.load_device]
             if not pin_state["hostbufs_initialized"]:
                 hostbuf_size = comfy.model_management.pinned_hostbuf_size(self.model_size())
-                pin_state["weights"] = (comfy_aimdo.host_buffer.HostBuffer(0, 64 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
-                pin_state["patches"] = (comfy_aimdo.host_buffer.HostBuffer(0, 8 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
-                pin_state["weights-loaded"] = (comfy_aimdo.host_buffer.HostBuffer(0, 64 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
-                pin_state["patches-loaded"] = (comfy_aimdo.host_buffer.HostBuffer(0, 8 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
-                pin_state["weights-fast"] = (comfy_aimdo.host_buffer.HostBuffer(0, 64 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
-                pin_state["patches-fast"] = (comfy_aimdo.host_buffer.HostBuffer(0, 8 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
+                limit_mib = args.clip_host_buffer_mib if self.is_clip else None
+                weight_prewarm = 64 * 1024 ** 2
+                patch_prewarm = 8 * 1024 ** 2
+                if limit_mib is not None:
+                    limit = limit_mib * 1024 ** 2
+                    pin_state["host_buffer_limit"] = limit
+                    hostbuf_size = min(hostbuf_size, limit)
+                    weight_prewarm = patch_prewarm = 0
+                    logging.info("CLIP HostBuffer limit: %d MiB for %s on %s", limit_mib, self.model.__class__.__name__, self.load_device)
+                for subset in comfy.model_management.ALL_PIN_SUBSETS:
+                    prewarm = weight_prewarm if subset.startswith("weights") else patch_prewarm
+                    pin_state[subset] = (comfy_aimdo.host_buffer.HostBuffer(0, prewarm, hostbuf_size), [], [-1], [0], [0], {})
                 pin_state["hostbufs_initialized"] = True
             pin_state["failed"] = False
             pin_state["active"] = True

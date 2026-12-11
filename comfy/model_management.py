@@ -656,6 +656,7 @@ def mark_mmap_dirty(storage):
 PIN_SUBSETS = [ "weights", "patches" ]
 LOADED_PIN_SUBSETS = [ "weights-loaded", "patches-loaded" ]
 FAST_PIN_SUBSETS = [ "weights-fast", "patches-fast" ]
+ALL_PIN_SUBSETS = PIN_SUBSETS + LOADED_PIN_SUBSETS + FAST_PIN_SUBSETS
 
 def models_for_pin_eviction(active, current_prompt=None):
     for loaded_model in current_loaded_models:
@@ -1475,8 +1476,14 @@ def reset_cast_buffers():
 
             pin_state["active"] = False
             model.partially_unload_ram(1e30, subsets=[ "patches", "patches-loaded", "patches-fast" ])
+            hostbuf_size = pinned_hostbuf_size(model.model_size())
+            prewarm = 8 * 1024 ** 2
+            limit = pin_state["host_buffer_limit"]
+            if limit is not None:
+                hostbuf_size = min(hostbuf_size, limit)
+                prewarm = 0
             for subset in ("patches", "patches-loaded", "patches-fast"):
-                pin_state[subset] = (comfy_aimdo.host_buffer.HostBuffer(0, 8 * 1024 * 1024, pinned_hostbuf_size(model.model_size())), [], [-1], [0], [0], {})
+                pin_state[subset] = (comfy_aimdo.host_buffer.HostBuffer(0, prewarm, hostbuf_size), [], [-1], [0], [0], {})
 
     STREAM_CAST_BUFFERS.clear()
     STREAM_AIMDO_CAST_BUFFERS.clear()

@@ -210,6 +210,7 @@ parser.add_argument("--fast", nargs="*", type=PerformanceFeature, help="Enable s
 parser.add_argument("--debug-hang", action="store_true", help="Enable stack trace dumps on Ctrl-C for debugging hangs.")
 
 parser.add_argument("--disable-pinned-memory", action="store_true", help="Disable pinned memory use.")
+parser.add_argument("--clip-host-buffer-mib", type=int, metavar="MiB", help="Limit retained DynamicVRAM HostBuffers per CLIP/text encoder and device. Zero disables these buffers. Defaults to the automatic memory policy.")
 
 parser.add_argument("--mmap-torch-files", action="store_true", help="Use mmap when loading ckpt/pt files.")
 parser.add_argument("--disable-mmap", action="store_true", help="Don't use mmap when loading safetensors.")
@@ -296,6 +297,9 @@ else:
 
 if args.cache_ram is not None and len(args.cache_ram) > 2:
     parser.error("--cache-ram accepts at most two values: active GB and inactive GB")
+
+if args.clip_host_buffer_mib is not None and args.clip_host_buffer_mib < 0:
+    parser.error("--clip-host-buffer-mib must be non-negative")
 
 if args.high_ram:
     args.cache_classic = True

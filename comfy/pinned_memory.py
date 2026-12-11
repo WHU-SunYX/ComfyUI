@@ -1,4 +1,5 @@
 import bisect
+import mmap
 
 import comfy.model_management
 import comfy.memory_management
@@ -78,7 +79,8 @@ def get_pin(module, subset="weights"):
 
 def pin_memory(module, subset="weights", size=None):
     pin_state = module._pin_state
-    if comfy.model_management.DISABLE_PINNED_MEMORY:
+    limit = pin_state["host_buffer_limit"]
+    if comfy.model_management.DISABLE_PINNED_MEMORY or limit == 0:
         return
 
     pin = get_pin(module, subset)
@@ -101,6 +103,17 @@ def pin_memory(module, subset="weights", size=None):
         priority = comfy.utils.bit_reverse_range(counter[0], 16)
         counter[0] += 1
         module_pin["balancer_priority"] = priority
+
+    if limit is not None:
+        # With prewarming disabled, each buffer commits its used size rounded to a host page.
+        total = 0
+        for name in comfy.model_management.ALL_PIN_SUBSETS:
+            used = pin_state[name][0].size
+            if name == subset:
+                used += size
+            total += (used + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+        if total > limit:
+            return _steal_pin(module, stack, buckets, size, priority, subset)
 
     comfy.memory_management.extra_ram_release(comfy.memory_management.RAM_CACHE_HEADROOM)
     if (not comfy.model_management.ensure_pin_budget(size, loaded=loaded) or
