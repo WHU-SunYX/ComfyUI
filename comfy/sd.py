@@ -348,6 +348,15 @@ class CLIP:
             pooled_dict["hooks"] = self.apply_hooks_to_conds
         return pooled_dict
 
+    def _release_host_buffers_after_encode(self):
+        patcher = self.patcher
+        if (model_management.args.clip_release_host_buffer and patcher.is_dynamic()
+                and model_management.is_device_cuda(patcher.load_device)):
+            released = patcher.release_host_buffers()
+            if released:
+                logging.info("CLIP HostBuffer release: freed=%.1f MiB for %s on %s",
+                             released / (1024 ** 2), type(self.cond_stage_model).__name__, patcher.load_device)
+
     def encode_from_tokens_scheduled(self, tokens, unprojected=False, add_dict: dict[str]={}, show_pbar=True):
         all_cond_pooled: list[tuple[torch.Tensor, dict[str]]] = []
         all_hooks = self.patcher.forced_hooks
@@ -409,6 +418,8 @@ class CLIP:
                         pbar.update(1)
                     model_management.throw_exception_if_processing_interrupted()
             all_hooks.reset()
+            if all_cond_pooled:
+                self._release_host_buffers_after_encode()
         if (args.h3_release_clip_vram and all_cond_pooled
                 and isinstance(self.cond_stage_model, comfy.text_encoders.minimax.MiniMaxH3TEModel)
                 and self.patcher.is_dynamic() and model_management.is_device_cuda(self.patcher.load_device)):
@@ -434,6 +445,7 @@ class CLIP:
             o = self.cond_stage_model.encode_token_weights(tokens)
 
         cond, pooled = o[:2]
+        self._release_host_buffers_after_encode()
         if return_dict:
             out = {"cond": cond, "pooled_output": pooled}
             if len(o) > 2:

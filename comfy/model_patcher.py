@@ -2198,6 +2198,18 @@ class ModelPatcherDynamic(ModelPatcher):
         pin_state = self.model.dynamic_pins[self.load_device]
         return pin_state["weights"][3][0] + pin_state["weights-loaded"][3][0] + pin_state["weights-fast"][3][0]
 
+    def release_host_buffers(self):
+        pin_state = self.model.dynamic_pins[self.load_device]
+        subsets = (comfy.model_management.PIN_SUBSETS + comfy.model_management.LOADED_PIN_SUBSETS
+                   + comfy.model_management.FAST_PIN_SUBSETS)
+        size = sum(pin_state[subset][0].size for subset in subsets)
+        if size == 0:
+            return 0
+        with comfy.model_management.cuda_device_context(self.load_device):
+            # The final forward may still have weight copies reading from these buffers.
+            comfy.model_management.synchronize()
+            return self.partially_unload_ram(size)
+
     def unregister_inactive_pins(self, ram_to_unload, subsets=[ "weights-loaded", "patches-loaded", "weights", "patches" ]):
         freed = 0
         pin_state = self.model.dynamic_pins[self.load_device]
