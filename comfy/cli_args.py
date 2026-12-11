@@ -177,6 +177,7 @@ parser.add_argument("--reserve-vram", type=float, default=None, help="Set the am
 parser.add_argument("--vram-headroom", type=float, default=0, help="Set the amount of vram in GB for DynamicVRAM to maintain as extra headroom above default. ComfyUI will try and keep this much VRAM completely free and unused, even counting VRAM from other apps.")
 parser.add_argument("--disable-nvml-pressure", action="store_true", help="Use CUDA instead of NVML for DynamicVRAM memory pressure.")
 parser.add_argument("--h3-release-clip-vram", action="store_true", help="Release MiniMax H3 CLIP's CUDA DynamicVRAM weight pages after conditioning is ready.")
+parser.add_argument("--h3-release-dit-vram-after-node", metavar="NODE_ID", help="Release the MiniMax H3 DiT's CUDA DynamicVRAM weight pages after the specified final SamplerCustomAdvanced node.")
 
 parser.add_argument("--async-offload", nargs='?', const=2, type=int, default=None, metavar="NUM_STREAMS", help="Use async weight offloading. An optional argument controls the amount of offload streams. Default is 2. Enabled by default on Nvidia.")
 parser.add_argument("--disable-async-offload", action="store_true", help="Disable async weight offloading.")

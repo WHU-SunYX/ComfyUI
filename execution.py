@@ -16,6 +16,7 @@ from comfy.cli_args import args, get_console_log_level
 import comfy.memory_management
 import comfy.model_management
 import comfy.model_patcher
+import comfy.model_base
 import comfy.model_prefetch
 import comfy.system_memory
 import comfy_aimdo.model_vbar
@@ -456,6 +457,28 @@ def _node_meta(dynprompt, unique_id) -> dict:
     }
 
 
+def _release_h3_dit_vram(node_id, guiders, sigmas, latents):
+    released_models = set()
+    for index, latent in enumerate(latents):
+        if isinstance(latent, ExecutionBlocker):
+            continue
+        # The node's list mapping repeats the last input when a list is shorter.
+        if sigmas[min(index, len(sigmas) - 1)].shape[-1] < 2:
+            continue
+        patcher = guiders[min(index, len(guiders) - 1)].model_patcher
+        if (type(patcher.model) is not comfy.model_base.MiniMaxH3
+                or not patcher.is_dynamic()
+                or not comfy.model_management.is_device_cuda(patcher.load_device)):
+            continue
+        key = (id(patcher.model), patcher.load_device)
+        if key in released_models:
+            continue
+        released_models.add(key)
+        released = patcher.release_weight_pages()
+        logging.info("MiniMax H3 DiT VRAM release: node=%s freed=%.1f MiB, resident=%.1f MiB",
+                     node_id, released / (1024 ** 2), patcher.loaded_size() / (1024 ** 2))
+
+
 async def execute(server: "ExecutionServer", dynprompt, caches, current_item, extra_data, executed, prompt_id, execution_list, pending_subgraph_results, pending_async_nodes, ui_outputs, asset_manager: AssetManager):
     unique_id = current_item
     real_node_id = dynprompt.get_real_node_id(unique_id)
@@ -583,6 +606,12 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
                     unblock()
                 asyncio.create_task(await_completion())
                 return (ExecutionResult.PENDING, None, None)
+
+            if (unique_id == args.h3_release_dit_vram_after_node
+                    and class_type == "SamplerCustomAdvanced" and not has_subgraph
+                    and comfy.memory_management.aimdo_enabled):
+                # Prefetch and cast buffers have finished using the weight destinations.
+                _release_h3_dit_vram(unique_id, input_data_all["guider"], input_data_all["sigmas"], output_data[0])
         cache_ui_value = ui_outputs.get(unique_id)
         if len(output_ui) > 0:
             asset_previews = take_asset_previews(output_ui)
