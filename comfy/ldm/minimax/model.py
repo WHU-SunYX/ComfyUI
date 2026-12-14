@@ -21,6 +21,7 @@ import math
 import torch
 import torch.nn as nn
 
+import comfy.cli_args
 import comfy.ldm.common_dit
 import comfy.model_management
 import comfy.model_prefetch
@@ -216,7 +217,19 @@ class MLP(nn.Module):
         self.fc2 = operations.Linear(ffn, hidden, bias=False, dtype=dtype, device=device)
 
     def forward(self, x):
-        return comfy.ops.linear_input_act(self.fc2, self.fc1(x), "swiglu")
+        projected = self.fc1(x)
+        if (
+            not comfy.cli_args.args.h3_release_fc1_output
+            or projected.dtype != torch.bfloat16
+            or isinstance(self.fc2.weight, comfy.quant_ops.QuantizedTensor)
+        ):
+            return comfy.ops.linear_input_act(self.fc2, projected, "swiglu")
+
+        comfy.ops.run_every_op()
+        activated = comfy.ops.INPUT_ACT_EAGER["swiglu"](projected)
+        # SwiGLU materializes its result. Release the FC1 output before FC2 allocates.
+        del projected
+        return self.fc2(activated)
 
 
 class AdalnProj(nn.Module):
