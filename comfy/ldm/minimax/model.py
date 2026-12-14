@@ -27,6 +27,7 @@ import comfy.model_prefetch
 import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
+from comfy.ldm.minimax import aimdo_profile
 from comfy.ldm.modules.attention import ComfyAttention, AttentionTensorContainer, optimized_attention
 
 FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
@@ -314,11 +315,22 @@ class DiTBlock(nn.Module):
 
     def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
         attention = self.attn if attention is None else attention
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
-        h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
-        x = _mod_gate(x, gate_msa, attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options), mod_segments)
-        h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
-        return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
+        block = transformer_options.get("block_index", -1)
+        with aimdo_profile.scope("adaln", block):
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
+            h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
+        with aimdo_profile.scope("attention", block):
+            attended = attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options)
+        with aimdo_profile.scope("adaln", block):
+            x = _mod_gate(x, gate_msa, attended, mod_segments)
+            del attended
+            h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
+        with aimdo_profile.scope("mlp", block):
+            transformed = self.mlp(h)
+        with aimdo_profile.scope("adaln", block):
+            x = _mod_gate(x, gate_mlp, transformed, mod_segments)
+            del transformed
+        return x
 
 
 class FinalLayer(nn.Module):
@@ -688,19 +700,20 @@ class MiniMaxH3Model(nn.Module):
         if compile_allocations:
             out = [torch.empty_like(x[0]), torch.empty_like(x[1])]
             comfy.model_prefetch.malloc_graph_begin(x[0].device)
-        graph_out = comfy.patcher_extension.WrapperExecutor.new_class_executor(
-            self._forward,
-            self,
-            comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options)
-        ).execute(x, timestep, context, transformer_options, minimax_payload=minimax_payload,
-                  denoise_mask=denoise_mask, audio_denoise_mask=audio_denoise_mask, **kwargs)
-        if compile_allocations:
-            out[0].copy_(graph_out[0])
-            out[1].copy_(graph_out[1])
-            del graph_out
-            comfy.model_prefetch.malloc_graph_end()
-        else:
-            out = graph_out
+        with aimdo_profile.forward(x[0].device, compile_allocations):
+            graph_out = comfy.patcher_extension.WrapperExecutor.new_class_executor(
+                self._forward,
+                self,
+                comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options)
+            ).execute(x, timestep, context, transformer_options, minimax_payload=minimax_payload,
+                      denoise_mask=denoise_mask, audio_denoise_mask=audio_denoise_mask, **kwargs)
+            if compile_allocations:
+                out[0].copy_(graph_out[0])
+                out[1].copy_(graph_out[1])
+                del graph_out
+                comfy.model_prefetch.malloc_graph_end()
+            else:
+                out = graph_out
 
         # Masked rows predict at mask * sigma; scale their velocity to match the outer x0 conversion.
         if denoise_mask is not None:
@@ -799,8 +812,9 @@ class MiniMaxH3Model(nn.Module):
             else:
                 mod_segments.append((a, b, row_base + SEG_TAG[kind]))
 
-        h = self._embed_and_pack(video_x, audio_x, context, layout, payload, transformer_options)
-        t_emb = self._time_embedding(unique_t, device, dtype)
+        with aimdo_profile.scope("input"):
+            h = self._embed_and_pack(video_x, audio_x, context, layout, payload, transformer_options)
+            t_emb = self._time_embedding(unique_t, device, dtype)
         h = self._run_blocks(h, t_emb, mod_segments, layout, transformer_options)
 
         # target streams are single contiguous segments (audio then video, last two)
@@ -815,13 +829,13 @@ class MiniMaxH3Model(nn.Module):
         else:
             audio_seg = (aa, ab, t_row[seg_t["audio"]])
         grids = (pdd_grid(self.final_layer.pdd_steps, shift_v), pdd_grid(self.final_layer.pdd_steps, shift_a))
-        v, a = self.final_layer(h, t_emb, video_seg, audio_seg, sigma_v, transformer_options.get("sample_sigmas"), grids)
+        with aimdo_profile.scope("output"):
+            v, a = self.final_layer(h, t_emb, video_seg, audio_seg, sigma_v, transformer_options.get("sample_sigmas"), grids)
 
-        video_out = unpatchify_video(v, latent_t, lat_h // 2, lat_w // 2, self.latents_dim, self.patch_size)
-        video_out = video_out[:, :, :orig_t, :orig_h, :orig_w]
-        audio_out = unpack_audio(a)
-
-        return [-video_out.to(video_x.dtype), -audio_out.to(audio_x.dtype)]
+            video_out = unpatchify_video(v, latent_t, lat_h // 2, lat_w // 2, self.latents_dim, self.patch_size)
+            video_out = video_out[:, :, :orig_t, :orig_h, :orig_w]
+            audio_out = unpack_audio(a)
+            return [-video_out.to(video_x.dtype), -audio_out.to(audio_x.dtype)]
 
 
 class MiniMaxH3ImageModel(MiniMaxH3Model):
@@ -840,17 +854,18 @@ class MiniMaxH3ImageModel(MiniMaxH3Model):
         if compile_allocations:
             out = torch.empty_like(x)
             comfy.model_prefetch.malloc_graph_begin(x.device)
-        graph_out = comfy.patcher_extension.WrapperExecutor.new_class_executor(
-            self._forward,
-            self,
-            comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options)
-        ).execute(x, timestep, context, transformer_options, minimax_payload=minimax_payload, **kwargs)
-        if not compile_allocations:
-            return graph_out
-        out.copy_(graph_out)
-        del graph_out
-        comfy.model_prefetch.malloc_graph_end()
-        return out
+        with aimdo_profile.forward(x.device, compile_allocations):
+            graph_out = comfy.patcher_extension.WrapperExecutor.new_class_executor(
+                self._forward,
+                self,
+                comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options)
+            ).execute(x, timestep, context, transformer_options, minimax_payload=minimax_payload, **kwargs)
+            if not compile_allocations:
+                return graph_out
+            out.copy_(graph_out)
+            del graph_out
+            comfy.model_prefetch.malloc_graph_end()
+            return out
 
     def _forward(self, x, timestep, context, transformer_options={}, minimax_payload=None, **kwargs):
         orig_h, orig_w = x.shape[3], x.shape[4]
@@ -884,11 +899,13 @@ class MiniMaxH3ImageModel(MiniMaxH3Model):
             else:
                 mod_segments.append((a, b, row_base + SEG_TAG[kind]))
 
-        h = self._embed_and_pack(x, None, context, layout, payload, transformer_options)
-        t_emb = self._time_embedding(unique_t, device, dtype)
+        with aimdo_profile.scope("input"):
+            h = self._embed_and_pack(x, None, context, layout, payload, transformer_options)
+            t_emb = self._time_embedding(unique_t, device, dtype)
         h = self._run_blocks(h, t_emb, mod_segments, layout, transformer_options)
 
         va, vb, _ = layout.segments[-1]  # the target image is the last segment
-        v, = self.final_layer(h, t_emb, (va, vb, t_row[t]), None, sigma, transformer_options.get("sample_sigmas"), (self.pdd_sigmas,))
-        out = unpatchify_video(v, latent_t, lat_h // 2, lat_w // 2, self.latents_dim, self.patch_size)
-        return -out[:, :, :, :orig_h, :orig_w].to(x.dtype)
+        with aimdo_profile.scope("output"):
+            v, = self.final_layer(h, t_emb, (va, vb, t_row[t]), None, sigma, transformer_options.get("sample_sigmas"), (self.pdd_sigmas,))
+            out = unpatchify_video(v, latent_t, lat_h // 2, lat_w // 2, self.latents_dim, self.patch_size)
+            return -out[:, :, :, :orig_h, :orig_w].to(x.dtype)
