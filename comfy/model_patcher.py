@@ -32,9 +32,11 @@ from typing import Callable, Optional
 import torch
 import tqdm
 
+import comfy.cli_args
 import comfy.float
 import comfy.hooks
 import comfy.lora
+import comfy.model_base
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
@@ -2004,6 +2006,17 @@ class ModelPatcherDynamic(ModelPatcher):
             pin_state["mark_weight_reads_cold"] = mark_cold
             if vbar is not None:
                 vbar.prioritize()
+                cap_mib = comfy.cli_args.args.h3_dit_vbar_cap_mib
+                if (
+                    cap_mib
+                    and comfy.model_management.is_device_cuda(device_to)
+                    and isinstance(self.model, comfy.model_base.MiniMaxH3)
+                ):
+                    # prioritize() resets the watermarked address range.
+                    cap_pages = min(cap_mib // 32, vbar.get_nr_pages())
+                    with comfy.model_management.cuda_device_context(device_to):
+                        vbar.set_watermark(cap_pages * (32 << 20))
+                    logging.info("MiniMax H3 DiT VBAR residency cap %d MiB on %s (requested %d MiB)", cap_pages * 32, device_to, cap_mib)
 
             loading = self._load_list(for_dynamic=True, default_device=device_to)
             loading.sort()

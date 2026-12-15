@@ -173,6 +173,7 @@ vram_group.add_argument("--lowvram", action="store_true", help="Doesn't do anyth
 vram_group.add_argument("--novram", action="store_true", help="When lowvram isn't enough.")
 vram_group.add_argument("--cpu", action="store_true", help="To use the CPU for everything (slow).")
 
+parser.add_argument("--h3-dit-vbar-cap-mib", type=int, default=0, metavar="MiB", help="Cap CUDA DynamicVRAM weight residency for MiniMax H3 DiT in MiB, rounded down to 32 MiB pages. Zero uses the automatic budget.")
 parser.add_argument("--reserve-vram", type=float, default=None, help="Set the amount of vram in GB you want to reserve for use by your OS/other software. By default some amount is reserved depending on your OS.")
 parser.add_argument("--vram-headroom", type=float, default=0, help="Set the amount of vram in GB for DynamicVRAM to maintain as extra headroom above default. ComfyUI will try and keep this much VRAM completely free and unused, even counting VRAM from other apps.")
 parser.add_argument("--disable-nvml-pressure", action="store_true", help="Use CUDA instead of NVML for DynamicVRAM memory pressure.")
@@ -299,6 +300,9 @@ if comfy.options.args_parsing:
     args = parser.parse_args()
 else:
     args = parser.parse_args([])
+
+if args.h3_dit_vbar_cap_mib < 0:
+    parser.error("--h3-dit-vbar-cap-mib must be non-negative")
 
 if args.cache_ram is not None and len(args.cache_ram) > 2:
     parser.error("--cache-ram accepts at most two values: active GB and inactive GB")
