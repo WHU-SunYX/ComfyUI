@@ -285,6 +285,8 @@ class CLIP:
         self.patcher.set_model_compute_dtype(torch.float32)
         self.patcher.hook_mode = comfy.hooks.EnumHookMode.MinVram
         self.patcher.is_clip = True
+        if args.h3_clip_vbar_cap_mib and isinstance(self.cond_stage_model, comfy.text_encoders.minimax.MiniMaxH3TEModel):
+            self.patcher.clip_vbar_cap_mib = args.h3_clip_vbar_cap_mib
         self.apply_hooks_to_conds = None
         if len(state_dict) > 0:
             if isinstance(state_dict, list):
