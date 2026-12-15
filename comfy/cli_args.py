@@ -198,6 +198,8 @@ parser.add_argument("--h3-release-fc1-output", action="store_true", help="Releas
 
 parser.add_argument("--force-non-blocking", action="store_true", help="Force ComfyUI to use non-blocking operations for all applicable tensors. This may improve performance on some non-Nvidia systems but can cause issues with some workflows.")
 
+parser.add_argument("--h3-release-ref-vae-vram", action="store_true", help="Release cached MiniMax H3 video VAE weight pages before H3 video sampling, after reference conditioning is ready.")
+
 parser.add_argument("--default-hashing-function", type=str, choices=['md5', 'sha1', 'sha256', 'sha512'], default='sha256', help="Allows you to choose the hash function to use for duplicate filename / contents comparison. Default is sha256.")
 
 parser.add_argument("--disable-smart-memory", action="store_true", help="Force ComfyUI to agressively offload to regular ram instead of keeping models in vram when it can.")

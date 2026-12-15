@@ -3,6 +3,10 @@ import torch
 import uuid
 import math
 import collections
+import logging
+import comfy.cli_args
+import comfy.ldm.minimax.vae
+import comfy.model_base
 import comfy.model_management
 import comfy.conds
 import comfy.model_patcher
@@ -178,6 +182,30 @@ def estimate_memory(model, noise_shape, conds):
     minimum_memory_required = model.model.memory_required([noise_shape[0]] + list(noise_shape[1:]), cond_shapes=cond_shapes_min)
     return memory_required, minimum_memory_required
 
+def _release_h3_reference_vae_vram(model: ModelPatcher, additional_models):
+    if (
+        not isinstance(model.model, comfy.model_base.MiniMaxH3)
+        or isinstance(model.model, comfy.model_base.MiniMaxH3Image)
+        or not comfy.model_management.is_device_cuda(model.load_device)
+    ):
+        return
+
+    sampling_models = {id(patcher.model) for patcher in additional_models}
+    for vae in comfy.model_management.loaded_models():
+        if (
+            vae.load_device != model.load_device
+            or not isinstance(vae.model, comfy.ldm.minimax.vae.MiniMaxH3VideoVAE)
+            or id(vae.model) in sampling_models
+        ):
+            continue
+
+        release_weight_pages = getattr(vae, "release_weight_pages", None)
+        if release_weight_pages is not None:
+            freed = release_weight_pages()
+            if freed:
+                logging.info("MiniMax H3 reference VAE VRAM release freed=%.1f MiB, resident=%.1f MiB",
+                             freed / 2**20, vae.loaded_size() / 2**20)
+
 def prepare_sampling(model: ModelPatcher, noise_shape, conds, model_options=None, force_full_load=False, force_offload=False):
     executor = comfy.patcher_extension.WrapperExecutor.new_executor(
         _prepare_sampling,
@@ -198,6 +226,8 @@ def _prepare_sampling(model: ModelPatcher, noise_shape, conds, model_options=Non
         memory_required, minimum_memory_required = estimate_memory(model, noise_shape, conds)
         memory_required += inference_memory
         minimum_memory_required += inference_memory
+    if comfy.cli_args.args.h3_release_ref_vae_vram:
+        _release_h3_reference_vae_vram(model, models)
     comfy.model_management.load_models_gpu([model] + models, memory_required=memory_required, minimum_memory_required=minimum_memory_required, force_full_load=force_full_load)
     real_model: BaseModel = model.model
 
