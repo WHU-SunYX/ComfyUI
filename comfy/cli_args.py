@@ -174,6 +174,9 @@ vram_group.add_argument("--novram", action="store_true", help="When lowvram isn'
 vram_group.add_argument("--cpu", action="store_true", help="To use the CPU for everything (slow).")
 
 parser.add_argument("--h3-dit-vbar-cap-mib", type=int, default=0, metavar="MiB", help="Cap CUDA DynamicVRAM weight residency for MiniMax H3 DiT in MiB, rounded down to 32 MiB pages. Zero uses the automatic budget.")
+parser.add_argument("--h3-dit-vbar-priority", nargs="?", const="all", choices=("all", "per-step"),
+                    help="Prioritize MiniMax H3 video DiT block 0 and weights outside block lookahead in the existing DynamicVRAM budget. "
+                         "Use per-step to leave text conditioning in its normal order. Omit the flag to keep the default layout.")
 parser.add_argument("--h3-clip-vbar-cap-mib", type=int, default=0, metavar="MiB", help="Cap CUDA DynamicVRAM weight residency for MiniMax H3 CLIP in MiB, rounded down to 32 MiB pages. Zero uses the automatic budget.")
 parser.add_argument("--reserve-vram", type=float, default=None, help="Set the amount of vram in GB you want to reserve for use by your OS/other software. By default some amount is reserved depending on your OS.")
 parser.add_argument("--vram-headroom", type=float, default=0, help="Set the amount of vram in GB for DynamicVRAM to maintain as extra headroom above default. ComfyUI will try and keep this much VRAM completely free and unused, even counting VRAM from other apps.")

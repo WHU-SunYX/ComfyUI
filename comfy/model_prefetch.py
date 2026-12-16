@@ -333,11 +333,16 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
 
         # Keep partially pinned groups reachable if pinning raises.
         queue[0] = (None, (module, comfy_modules))
+        if block_prefetch is not None:
+            payload_before = reader.bytes
         with block_prefetch.consume(prefetch) if block_prefetch is not None else nullcontext():
             offload_stream, fully_faulted = pin_modules(comfy_modules, device, dtype)
         queue[0] = (offload_stream, (module, comfy_modules))
-        if block_prefetch is not None and queue[1] is not None:
-            _schedule_gds_block(block_prefetch, queue[1], device)
+        if block_prefetch is not None:
+            # Only the first pop consumes make_prefetch_queue's leading sentinel.
+            block_prefetch.record_block(consumed is None, bool(comfy_modules) and fully_faulted, reader.bytes - payload_before)
+            if queue[1] is not None:
+                _schedule_gds_block(block_prefetch, queue[1], device)
 
     if core is not None:
         if enable_graph and fully_faulted and module in GRAPH_WARMED_MODULES:

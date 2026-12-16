@@ -145,6 +145,22 @@ class _BlockPrefetch:
         self.bytes_used = 0
         self.consumer_wait_seconds = 0.0
         self.buffer_wait_seconds = 0.0
+        self.block_payload = 0
+        self.block0_calls = 0
+        self.block0_full_hits = 0
+        self.block0_payload = 0
+        self.block0_repeat_payload = 0
+
+    def record_block(self, first, full_hit, payload):
+        # Consumer payload includes copies from lookahead. Worker reads and
+        # cuFile alignment padding are counted separately by the native reader.
+        self.block_payload += payload
+        if first:
+            if self.block0_calls:
+                self.block0_repeat_payload += payload
+            self.block0_calls += 1
+            self.block0_full_hits += int(full_hit)
+            self.block0_payload += payload
 
     def available(self):
         if self.disabled:
@@ -341,6 +357,13 @@ class _BlockPrefetch:
     def close(self):
         if self.executor is not None:
             self.executor.shutdown(wait=True)
+        if self.block0_calls:
+            mib = 1 << 20
+            logging.info("GDS DiT residency: block0_calls=%d block0_full_hits=%d block0_gds_mib=%.2f "
+                         "block0_repeat_gds_mib=%.2f outside_queue_gds_mib=%.2f demand_mib=%.2f",
+                         self.block0_calls, self.block0_full_hits, self.block0_payload / mib,
+                         self.block0_repeat_payload / mib, (self.reader.bytes - self.block_payload) / mib,
+                         (self.reader.bytes - self.bytes_used) / mib)
         logging.info("GDS block prefetch: buffer_mib=%d queued=%d hit_tensors=%d hit_bytes=%d cufile_reads=%d cufile_bytes=%d "
                      "cufile_seconds=%.3f consumer_wait_seconds=%.3f buffer_wait_seconds=%.3f",
                      self.capacity >> 20 if self.executor is not None else 0,

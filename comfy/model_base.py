@@ -89,6 +89,7 @@ import comfy.ldm.moss_image.model
 import comfy.ldm.fibo2.model
 import comfy.ldm.pan2.model
 
+import comfy.cli_args
 import comfy.model_management
 import comfy.utils
 import comfy.patcher_extension
@@ -2228,6 +2229,28 @@ class Hunyuan3Dv2_1(BaseModel):
 class MiniMaxH3(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLOW_AV, device=None, unet_model=comfy.ldm.minimax.model.MiniMaxH3Model):
         super().__init__(model_config, model_type, device=device, unet_model=unet_model)
+
+    def get_dynamic_vram__units(self):
+        mode = comfy.cli_args.args.h3_dit_vbar_priority
+        if mode is None or isinstance(self, MiniMaxH3Image):
+            return [], []
+
+        # Block 0 has no predecessor to issue its lookahead. Allocate it and
+        # the per-step projections first, below the existing VBAR watermark.
+        dit = self.diffusion_model
+        if not dit.blocks:
+            return [], []
+        first = [dit.blocks[0], dit.video_patch_proj]
+        if dit.audio_latents_dim is not None:
+            first.append(dit.audio_patch_proj)
+        if not dit.use_adaln_curves:
+            first.append(dit.time_embedder)
+        first.append(dit.final_layer)
+        if mode == "all":
+            # extra_conds normally refines text once per sampling run.
+            first.extend((dit.condition_proj, dit.token_refiner))
+        logging.info("MiniMax H3 DiT VBAR priority: mode=%s groups=%d", mode, len(first))
+        return first, []
 
     def audio_scale(self):
         """Scale the sampler carries the audio stream at, 1.0 when not sampling the packed latent."""
