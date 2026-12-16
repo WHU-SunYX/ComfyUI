@@ -1,7 +1,7 @@
 import ctypes
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
@@ -103,10 +103,28 @@ def _plan_prefetch(slices, capacity, file_size):
     return (_PrefetchRange * len(ranges))(*ranges), offsets
 
 
+def _segment_prefetch_ranges(ranges, buffer_start, capacity, segment_bytes):
+    segments = {}
+    for read_range in ranges:
+        file_offset = read_range.file_offset
+        buffer_offset = (buffer_start + read_range.buffer_offset) % capacity
+        remaining = read_range.bytes
+        while remaining:
+            segment = buffer_offset // segment_bytes
+            end = min(capacity, (segment + 1) * segment_bytes)
+            size = min(remaining, end - buffer_offset)
+            segments.setdefault(segment, []).append(_PrefetchRange(file_offset, size, buffer_offset))
+            file_offset += size
+            buffer_offset = (buffer_offset + size) % capacity
+            remaining -= size
+    return segments
+
+
 class _BlockPrefetch:
-    def __init__(self, reader, capacity):
+    def __init__(self, reader, capacity, segment_bytes=0):
         self.reader = reader
         self.capacity = capacity
+        self.segment_bytes = min(segment_bytes, capacity)
         self.executor = None
         self.disabled = False
         self.allocated = False
@@ -116,8 +134,13 @@ class _BlockPrefetch:
         self.consuming = False
         self.copy_streams = set()
         self.reuse_events = []
+        self.segment_jobs = {}
+        self.segment_reuse_events = {}
+        self.block_buffer_start = 0
+        self.next_buffer_start = 0
         self.counts = _ReadCounts()
         self.blocks_queued = 0
+        self.segments_queued = 0
         self.tensors_used = 0
         self.bytes_used = 0
         self.consumer_wait_seconds = 0.0
@@ -126,6 +149,12 @@ class _BlockPrefetch:
     def available(self):
         if self.disabled:
             return False
+        if self.segment_jobs:
+            if any(not job.done() for job in self.segment_jobs.values()):
+                return False
+            for job in self.segment_jobs.values():
+                job.result()
+            self.segment_jobs.clear()
         if self.job is not None:
             if not self.job.done():
                 return False
@@ -156,11 +185,38 @@ class _BlockPrefetch:
                 self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gds-dit")
         elif device != reader.device:
             raise RuntimeError("GDS block prefetch requires one CUDA device per prompt.")
-        self.job = self.executor.submit(self._read_block, ranges, self.reuse_events)
-        self.reuse_events = []
+        if self.segment_bytes:
+            self._schedule_segments(ranges)
+        else:
+            self.job = self.executor.submit(self._read_block, ranges, self.reuse_events)
+            self.reuse_events = []
         self.block = block
         self.offsets = offsets
         self.blocks_queued += 1
+
+    def _schedule_segments(self, ranges):
+        self.block_buffer_start = self.next_buffer_start
+        segments = _segment_prefetch_ranges(ranges, self.block_buffer_start, self.capacity, self.segment_bytes)
+        for segment, reads in segments.items():
+            events = tuple(self.segment_reuse_events.get(segment, {}).values())
+            batch = (_PrefetchRange * len(reads))(*reads)
+            self.segment_jobs[segment] = self.executor.submit(self._read_block, batch, events)
+            self.segment_reuse_events.pop(segment, None)
+        self.segments_queued += len(segments)
+
+        # Start the next read after this block so it can use the untouched space first.
+        used = ranges[-1].buffer_offset + ranges[-1].bytes
+        end = (self.block_buffer_start + used) % self.capacity
+        self.next_buffer_start = ((end + self.segment_bytes - 1) // self.segment_bytes) * self.segment_bytes
+        if self.next_buffer_start >= self.capacity:
+            self.next_buffer_start = 0
+
+    def _wait_segments(self):
+        if self.segment_jobs:
+            jobs = self.segment_jobs.values()
+            wait(jobs)
+            for job in jobs:
+                job.result()
 
     def _read_block(self, ranges, events):
         reader = self.reader
@@ -180,17 +236,25 @@ class _BlockPrefetch:
             yield
             return
         self.consuming = True
+        previous_hits = self.tensors_used
         try:
             yield
+            if self.segment_jobs and self.tensors_used > previous_hits:
+                # A slice can become resident after planning. Drain unused reads after
+                # enqueueing the D2D copies so they do not displace the next prefetch.
+                start = perf_counter()
+                self._wait_segments()
+                self.consumer_wait_seconds += perf_counter() - start
         finally:
             self.consuming = False
             self.block = None
             self.offsets.clear()
-            for stream in self.copy_streams:
-                event = torch.cuda.Event(blocking=True)
-                event.record(stream)
-                self.reuse_events.append(event)
-            self.copy_streams.clear()
+            if not self.segment_bytes:
+                for stream in self.copy_streams:
+                    event = torch.cuda.Event(blocking=True)
+                    event.record(stream)
+                    self.reuse_events.append(event)
+                self.copy_streams.clear()
 
     def copy(self, info, destination, stream):
         if not self.consuming:
@@ -198,20 +262,51 @@ class _BlockPrefetch:
         offset = self.offsets.get((info.offset, info.size))
         if offset is None:
             return False
-        if self.job is not None:
-            start = perf_counter()
-            self.job.result()
-            self.consumer_wait_seconds += perf_counter() - start
-            self.job = None
-        self.copy_streams.add(stream)
-        reader = self.reader
-        status = reader.lib.comfy_gds_copy_prefetched(reader.handle, offset, info.size, destination.data_ptr(),
-                                                     stream.cuda_stream, reader.error, len(reader.error))
-        if status:
-            raise RuntimeError(f"GDS DiT block copy failed at offset {info.offset}: {reader.error.value.decode(errors='replace')}")
+        if self.segment_bytes:
+            self._copy_from_segments(info, offset, destination.data_ptr(), stream)
+        else:
+            if self.job is not None:
+                start = perf_counter()
+                self.job.result()
+                self.consumer_wait_seconds += perf_counter() - start
+                self.job = None
+            self.copy_streams.add(stream)
+            self._copy_prefetched(info, offset, info.size, destination.data_ptr(), stream)
         self.tensors_used += 1
         self.bytes_used += info.size
         return True
+
+    def _copy_from_segments(self, info, offset, address, stream):
+        offset = (self.block_buffer_start + offset) % self.capacity
+        first_size = min(info.size, self.capacity - offset)
+        copies = [(offset, first_size, address)]
+        if first_size < info.size:
+            copies.append((0, info.size - first_size, address + first_size))
+
+        segments = set()
+        for copy_offset, size, _ in copies:
+            segments.update(range(copy_offset // self.segment_bytes, (copy_offset + size - 1) // self.segment_bytes + 1))
+        wait_start = perf_counter()
+        for segment in segments:
+            self.segment_jobs[segment].result()
+        self.consumer_wait_seconds += perf_counter() - wait_start
+
+        self.copy_streams.add(stream)
+        for copy_offset, size, target in copies:
+            self._copy_prefetched(info, copy_offset, size, target, stream)
+        event = torch.cuda.Event(blocking=True)
+        event.record(stream)
+        for segment in segments:
+            # The latest event on each stream also covers its earlier copies.
+            self.segment_reuse_events.setdefault(segment, {})[stream] = event
+        self.copy_streams.discard(stream)
+
+    def _copy_prefetched(self, info, offset, size, address, stream):
+        reader = self.reader
+        status = reader.lib.comfy_gds_copy_prefetched(reader.handle, offset, size, address,
+                                                     stream.cuda_stream, reader.error, len(reader.error))
+        if status:
+            raise RuntimeError(f"GDS DiT block copy failed at offset {info.offset}: {reader.error.value.decode(errors='replace')}")
 
     def finish(self, release_buffer):
         job, self.job = self.job, None
@@ -219,6 +314,7 @@ class _BlockPrefetch:
         try:
             if job is not None:
                 job.result()
+            self._wait_segments()
         finally:
             # Any use of the block buffer recorded before teardown must outlive its copies.
             with torch.cuda.device(reader.device):
@@ -226,6 +322,9 @@ class _BlockPrefetch:
                     stream.synchronize()
                 for event in self.reuse_events:
                     event.synchronize()
+                for events in self.segment_reuse_events.values():
+                    for event in events.values():
+                        event.synchronize()
                 if release_buffer and self.allocated:
                     status = reader.lib.comfy_gds_release_prefetch(reader.handle, reader.error, len(reader.error))
                     if status:
@@ -233,6 +332,9 @@ class _BlockPrefetch:
                     self.allocated = False
             self.copy_streams.clear()
             self.reuse_events.clear()
+            self.segment_jobs.clear()
+            self.segment_reuse_events.clear()
+            self.next_buffer_start = 0
             self.block = None
             self.offsets.clear()
 
@@ -245,6 +347,9 @@ class _BlockPrefetch:
                      self.blocks_queued, self.tensors_used, self.bytes_used, self.counts.cufile_reads,
                      self.counts.cufile_bytes, self.counts.cufile_seconds, self.consumer_wait_seconds,
                      self.buffer_wait_seconds)
+        if self.segment_bytes:
+            logging.info("GDS segmented block prefetch: segment_mib=%d segments_queued=%d",
+                         self.segment_bytes >> 20, self.segments_queued)
 
 
 @lru_cache(maxsize=1)
@@ -266,7 +371,7 @@ def _load_library(library):
 
 
 class _WeightReader:
-    def __init__(self, path, library, double_buffer, block_prefetch_mib=0):
+    def __init__(self, path, library, double_buffer, block_prefetch_mib=0, *, segment_mib=0):
         self.path = os.path.realpath(path)
         self.library = _library_path(library)
         self.double_buffer = double_buffer
@@ -278,7 +383,7 @@ class _WeightReader:
         self.tensors = 0
         self.bytes = 0
         self.seconds = 0.0
-        self.block_prefetch = _BlockPrefetch(self, block_prefetch_mib << 20) if block_prefetch_mib else None
+        self.block_prefetch = _BlockPrefetch(self, block_prefetch_mib << 20, segment_mib << 20) if block_prefetch_mib else None
 
     def matches(self, storage):
         return getattr(storage, "_comfy_source_path", None) == self.path
@@ -356,11 +461,11 @@ class _WeightReader:
 
 
 @contextmanager
-def prompt_reader(weight_file, library, double_buffer=False, block_prefetch_mib=0):
+def prompt_reader(weight_file, library, double_buffer=False, block_prefetch_mib=0, *, segment_mib=0):
     if weight_file is None:
         yield
         return
-    reader = _WeightReader(weight_file, library, double_buffer, block_prefetch_mib)
+    reader = _WeightReader(weight_file, library, double_buffer, block_prefetch_mib, segment_mib=segment_mib)
     token = _reader.set(reader)
     try:
         yield

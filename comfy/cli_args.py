@@ -191,6 +191,7 @@ parser.add_argument("--gds-weight-file", metavar="FILE", help="Read eligible Dyn
 parser.add_argument("--gds-reader-lib", metavar="FILE", help="Path to the native GDS weight reader library.")
 parser.add_argument("--gds-double-buffer", action="store_true", help="Use two GPU staging slots for GDS reads and overlap storage reads with CUDA copies.")
 parser.add_argument("--gds-block-prefetch-mib", type=int, default=0, metavar="MiB", help="GPU buffer size for GDS lookahead of one MiniMax H3 DiT block. Zero disables block prefetch.")
+parser.add_argument("--gds-block-prefetch-segment-mib", type=int, default=0, metavar="MiB", help="Reuse the GDS block prefetch buffer in segments of this size without increasing its total size. Zero uses whole-block synchronization.")
 parser.add_argument("--disable-cuda-graphs", action="store_true", help="Disable CUDA graphs.")
 parser.add_argument("--disable-comfy-compiler", action="store_true", help="Disable the Comfy model compiler, including its CUDA graph subfeature.")
 parser.add_argument("--assert-graph-breaks", action="store_true", help="Fail on Comfy model compiler graph breaks.")
@@ -323,6 +324,10 @@ if args.gds_block_prefetch_mib < 0:
     parser.error("--gds-block-prefetch-mib must be non-negative")
 if args.gds_block_prefetch_mib and not args.gds_weight_file:
     parser.error("--gds-block-prefetch-mib requires --gds-weight-file")
+if args.gds_block_prefetch_segment_mib < 0:
+    parser.error("--gds-block-prefetch-segment-mib must be non-negative")
+if args.gds_block_prefetch_segment_mib and not args.gds_block_prefetch_mib:
+    parser.error("--gds-block-prefetch-segment-mib requires --gds-block-prefetch-mib")
 
 if args.gds_weight_file:
     args.disable_cuda_graphs = True
