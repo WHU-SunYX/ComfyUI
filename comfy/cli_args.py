@@ -200,6 +200,9 @@ parser.add_argument("--disable-comfy-compiler", action="store_true", help="Disab
 parser.add_argument("--assert-graph-breaks", action="store_true", help="Fail on Comfy model compiler graph breaks.")
 
 parser.add_argument("--h3-release-fc1-output", action="store_true", help="Release the MiniMax H3 BF16 MLP FC1 output after SwiGLU and before a non-quantized FC2.")
+parser.add_argument("--h3-adaln-precompute", type=int, nargs="?", const=384, default=0, metavar="MiB",
+                    help="Precompute MiniMax H3 BF16 video DiT AdaLN rows during the first forward with DynamicVRAM. "
+                         "Optional GPU cache limit per conditioning in MiB (384 when enabled, 0 disables).")
 
 parser.add_argument("--force-non-blocking", action="store_true", help="Force ComfyUI to use non-blocking operations for all applicable tensors. This may improve performance on some non-Nvidia systems but can cause issues with some workflows.")
 
@@ -313,6 +316,9 @@ if args.h3_dit_vbar_cap_mib < 0:
 
 if args.h3_clip_vbar_cap_mib < 0:
     parser.error("--h3-clip-vbar-cap-mib must be non-negative")
+
+if args.h3_adaln_precompute < 0:
+    parser.error("--h3-adaln-precompute must be non-negative")
 
 if args.cache_ram is not None and len(args.cache_ram) > 2:
     parser.error("--cache-ram accepts at most two values: active GB and inactive GB")

@@ -16,6 +16,7 @@ video schedule (ModelSamplingAV); forward() undoes that scale and converts the
 velocity back, so _forward only ever sees the stream's own latent.
 """
 
+import logging
 import math
 
 import torch
@@ -242,15 +243,109 @@ class AdalnProj(nn.Module):
         self.apply_silu = apply_silu
         self.linear = operations.Linear(t_dim, expand * hidden * modalities, bias=True, dtype=dtype, device=device)
 
+    def project_rows(self, t_emb):
+        x = self.linear(nn.functional.silu(t_emb) if self.apply_silu else t_emb)
+        return x.view(x.shape[0] * self.modalities, self.expand * self.hidden)
+
     def forward(self, t_emb):
         # [M, t_dim] -> expand tensors of [M*modalities, hidden]
-        x = self.linear(nn.functional.silu(t_emb) if self.apply_silu else t_emb)
-        x = x.view(x.shape[0] * self.modalities, self.expand * self.hidden)
-        return x.chunk(self.expand, dim=-1)
+        return self.project_rows(t_emb).chunk(self.expand, dim=-1)
 
 
 # adaln modality tag per packed segment kind (text 1, visual 0, audio 2); mod rows are timestep * 3 + tag
 SEG_TAG = {"text": 1, "video": 0, "audio": 2, "cond": 0, "ref_img": 0, "cond_audio": 2, "ref_audio": 2}
+
+
+def _segment_times(t_v, t_a, vis_aug, aud_aug):
+    return {"text": t_v, "video": t_v, "audio": t_a,
+            "cond": max(t_v, vis_aug), "ref_img": max(t_v, vis_aug),
+            "cond_audio": max(t_a, aud_aug), "ref_audio": max(t_a, aud_aug)}
+
+
+class AdaLNPrecompute:
+    """Per-conditioning table of the six modulation vectors used by each video DiT block."""
+
+    def __init__(self, limit_mib):
+        self.limit_mib = limit_mib
+        self.steps = None
+        self.hits = self.misses = 0
+
+    def prepare(self, model, sigmas, current, layout, payload, shifts, t_emb):
+        # Leave lookup disabled until every block has been filled successfully.
+        self.steps = {}
+        if not torch.is_tensor(sigmas) or sigmas.ndim != 1 or sigmas.numel() < 3:
+            logging.info("MiniMax H3 AdaLN precompute skipped (no multi-step sigma schedule)")
+            return
+        device, dtype = t_emb.device, t_emb.dtype
+        # Match ModelSamplingAV.timestep and the round trip in _forward. The terminal sigma is not evaluated.
+        sigma_v = ((sigmas[:-1].to(device) * 1000.0).float() / 1000.0).clamp(min=1e-6)
+        times = torch.stack((1.0 - sigma_v, 1.0 - time_shift_sigma(sigma_v, *shifts)), dim=1).tolist()
+        vis_aug = float(payload.get("visual_cond_noise_aug", VISUAL_COND_TIMESTEP))
+        aud_aug = float(payload.get("audio_cond_noise_aug", AUDIO_COND_TIMESTEP))
+        kinds = {kind for _, _, kind in layout.segments}
+        roles = {(kind, SEG_TAG[kind]) for kind in kinds}
+        if payload.get("text_token_tags") is not None:
+            roles.update(("text", int(tag)) for tag in payload["text_token_tags"].view(-1).tolist())
+
+        width = 6 * model.hidden_size
+        row_bytes = len(model.blocks) * width * dtype.itemsize
+        embed_bytes = t_emb.shape[-1] * dtype.itemsize
+        specs = {}
+        total = size = 0
+        for i, (tv, ta) in enumerate(times):
+            seg_t = _segment_times(tv, ta, vis_aug, aud_aug)
+            key = tuple(sorted({tv, ta} | {seg_t[k] for k in kinds}))
+            if not all(math.isfinite(t) for t in key) or (i == 0 and key != current):
+                logging.info("MiniMax H3 AdaLN precompute skipped (incompatible sigma schedule)")
+                return
+            if key == current or key in specs:
+                continue
+            rows = sorted({key.index(seg_t[k]) * 3 + tag for k, tag in roles})
+            total += len(rows)
+            size += len(rows) * row_bytes + len(key) * embed_bytes
+            if size > (self.limit_mib << 20):
+                logging.info("MiniMax H3 AdaLN precompute skipped (cache exceeds %d MiB)", self.limit_mib)
+                return
+            specs[key] = rows
+        if not specs:
+            return
+
+        try:
+            storage = torch.empty((len(model.blocks), total, width), dtype=dtype, device=device)
+        except torch.OutOfMemoryError:
+            logging.warning("MiniMax H3 AdaLN precompute skipped (cache allocation failed)")
+            return
+        pending = {}
+        offset = 0
+        for key, rows in specs.items():
+            # Preserve the original per-step GEMM shapes and precision, including coincident times.
+            emb = model._time_embedding(key, device, dtype)
+            index = torch.tensor(rows, dtype=torch.long, device=device)
+            view = storage[:, offset:offset + len(rows)]
+            pending[key] = ({row: j for j, row in enumerate(rows)}, view, emb, index)
+            offset += len(rows)
+        return pending
+
+    def publish(self, pending):
+        self.steps = {key: (remap, table, emb) for key, (remap, table, emb, _) in pending.items()}
+        size = sum(t.numel() * t.element_size() for _, table, emb in self.steps.values() for t in (table, emb))
+        logging.info("MiniMax H3 AdaLN precompute ready: future_steps=%d cache_mib=%.2f", len(self.steps), size / (1 << 20))
+
+    def lookup(self, key, segments, device, dtype):
+        # A sampler may revisit a sigma, skip a step, or evaluate an intermediate point.
+        entry = self.steps.get(key)
+        if entry is not None:
+            remap, table, emb = entry
+            if table.device == device and table.dtype == dtype and all(row in remap for _, _, row in segments):
+                self.hits += 1
+                if self.hits == 1 or self.hits == len(self.steps):
+                    logging.info("MiniMax H3 AdaLN precompute: hits=%d misses=%d projections_reused=%d",
+                                 self.hits, self.misses, self.hits * table.shape[0])
+                return table, [(a, b, remap[row]) for a, b, row in segments], emb
+        self.misses += 1
+        if self.misses == 1:
+            logging.info("MiniMax H3 AdaLN precompute miss, using live projections for this forward")
+        return None, segments, None
 
 
 def _tag_runs(a, b, row_base, tags):
@@ -326,11 +421,12 @@ class DiTBlock(nn.Module):
                                     dtype=adaln_dtype if adaln_dtype is not None else dtype,
                                     device=device, operations=operations)
 
-    def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
+    def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None, adaln_rows=None):
         attention = self.attn if attention is None else attention
         block = transformer_options.get("block_index", -1)
         with aimdo_profile.scope("adaln", block):
-            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
+            mods = self.adaln_proj(t_emb) if adaln_rows is None else adaln_rows.chunk(6, dim=-1)
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mods
             h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
         with aimdo_profile.scope("attention", block):
             attended = attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options)
@@ -671,18 +767,30 @@ class MiniMaxH3Model(nn.Module):
             return torch.lerp(table[i0], table[i0 + 1], (pos - i0).unsqueeze(1))  # blend the two rows by the fractional part
         return self.time_embedder(t_vals).to(dtype)
 
-    def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+    def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options, adaln_rows=None, pending=None):
         device = h.device
         # rotation table computed once per forward, consumed by the kitchen split-half rope
         rope_freqs = rope_rotation_table(self.rope_freqs(layout.position_ids, device), h.dtype)
 
         patches_replace = transformer_options.get("patches_replace", {})
         blocks_replace = patches_replace.get("dit", {})
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), device, transformer_options)
+        groups = list(self.blocks)
+        if adaln_rows is not None:
+            groups = [tuple(child for child in block.children() if child is not block.adaln_proj) for block in self.blocks]
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(groups, device, transformer_options)
         for i, block in enumerate(self.blocks):
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block",
                                                    gds_block_lookahead=not blocks_replace)
             transformer_options["block_index"] = i
+            if pending:
+                # Reuse the same pinned weights as this block's live projection. Never perform a second SSD scan.
+                if getattr(block.adaln_proj.linear, "_prefetch", None) is None:
+                    logging.info("MiniMax H3 AdaLN precompute skipped (block %d was not prefetched)", i)
+                    pending.clear()
+                else:
+                    with comfy.model_prefetch.pause_malloc_graph():
+                        for _, table, emb, index in pending.values():
+                            torch.index_select(block.adaln_proj.project_rows(emb), 0, index, out=table[i])
             if ("double_block", i) in blocks_replace:
                 def block_wrap(args):
                     return {"img": block(args["img"], args["t_emb"], args["mod_segments"], args["rope_freqs"],
@@ -691,6 +799,8 @@ class MiniMaxH3Model(nn.Module):
                     {"img": h, "t_emb": t_emb, "mod_segments": mod_segments, "rope_freqs": rope_freqs,
                      "layout": layout, "transformer_options": transformer_options},
                     {"original_block": block_wrap})["img"]
+            elif adaln_rows is not None:
+                h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options, adaln_rows=adaln_rows[i])
             else:
                 h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
@@ -772,9 +882,7 @@ class MiniMaxH3Model(nn.Module):
         # distinct timesteps are known analytically: text/pad follow video, cond rows pin near 1
         vis_aug = float(payload.get("visual_cond_noise_aug", VISUAL_COND_TIMESTEP))
         aud_aug = float(payload.get("audio_cond_noise_aug", AUDIO_COND_TIMESTEP))
-        seg_t = {"text": t_v, "video": t_v, "audio": t_a,
-                 "cond": max(t_v, vis_aug), "ref_img": max(t_v, vis_aug),
-                 "cond_audio": max(t_a, aud_aug), "ref_audio": max(t_a, aud_aug)}
+        seg_t = _segment_times(t_v, t_a, vis_aug, aud_aug)
 
         # masked rows run at their own strength: mask value m puts a row at sigma = m * sigma_stream,
         # so its label is 1 - m * sigma, clamped at the cond timestep for fully preserved rows
@@ -825,10 +933,31 @@ class MiniMaxH3Model(nn.Module):
             else:
                 mod_segments.append((a, b, row_base + SEG_TAG[kind]))
 
+        cache = payload.get("adaln_precompute")
+        pending = adaln_rows = t_emb = None
+        if cache is not None:
+            if (self.use_adaln_curves or not self.blocks or torch.is_grad_enabled() or torch.is_autocast_enabled()
+                    or device.type != "cuda" or dtype != torch.bfloat16
+                    or denoise_mask is not None or audio_denoise_mask is not None
+                    or transformer_options.get("patches_replace", {}).get("dit")
+                    or not transformer_options.get("prefetch_dynamic_vbars")):
+                if cache.steps is None:
+                    logging.info("MiniMax H3 AdaLN precompute skipped (requires unmasked BF16 CUDA video DiT with block prefetch)")
+                cache.steps = {}
+            elif cache.steps:
+                adaln_rows, mod_segments, t_emb = cache.lookup(tuple(unique_t), mod_segments, device, dtype)
         with aimdo_profile.scope("input"):
             h = self._embed_and_pack(video_x, audio_x, context, layout, payload, transformer_options)
-            t_emb = self._time_embedding(unique_t, device, dtype)
-        h = self._run_blocks(h, t_emb, mod_segments, layout, transformer_options)
+            if t_emb is None:
+                t_emb = self._time_embedding(unique_t, device, dtype)
+        if cache is not None and cache.steps is None:
+            # Cross-forward storage must live outside Aimdo's per-forward allocation graph.
+            with comfy.model_prefetch.pause_malloc_graph():
+                pending = cache.prepare(self, transformer_options.get("sample_sigmas"), tuple(unique_t),
+                                        layout, payload, (shift_v, shift_a), t_emb)
+        h = self._run_blocks(h, t_emb, mod_segments, layout, transformer_options, adaln_rows, pending)
+        if pending:
+            cache.publish(pending)
 
         # target streams are single contiguous segments (audio then video, last two)
         va, vb, _ = next(s for s in layout.segments if s[2] == "video")

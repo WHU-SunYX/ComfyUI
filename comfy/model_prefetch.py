@@ -152,13 +152,19 @@ def pin_modules(comfy_modules, device, dtype=None):
     return offload_stream, fully_faulted
 
 
+def _prefetch_modules(group):
+    # GDS lookahead and VBAR pinning must see exactly the same submodules.
+    for root in group if isinstance(group, (list, tuple)) else (group,):
+        yield from root.modules()
+
+
 def _schedule_gds_block(block_prefetch, block, device):
     if not block_prefetch.available():
         return
     slices = []
     residency = {}
     page_size = 32 << 20  # DynamicVRAM VBAR page size
-    for s in block.modules():
+    for s in _prefetch_modules(block):
         if not hasattr(s, "_v") or isinstance(s, comfy.ops.WritableWeight):
             continue
         if s._v_signature is not None:
@@ -324,12 +330,7 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
     if prefetch is not None:
         reader = weight_gds.current_reader() if gds_block_lookahead else None
         block_prefetch = None if reader is None else reader.block_prefetch
-        comfy_modules = []
-        prefetch_modules = prefetch if isinstance(prefetch, (list, tuple)) else (prefetch,)
-        for root in prefetch_modules:
-            for s in root.modules():
-                if hasattr(s, "_v"):
-                    comfy_modules.append(s)
+        comfy_modules = [s for s in _prefetch_modules(prefetch) if hasattr(s, "_v")]
 
         # Keep partially pinned groups reachable if pinning raises.
         queue[0] = (None, (module, comfy_modules))

@@ -2321,6 +2321,15 @@ class MiniMaxH3(BaseModel):
                 cross_attn.shape[1], vs[2], (vs[3] + 1) // 2 * 2, (vs[4] + 1) // 2 * 2,
                 latent_shapes[1][-1], keyframes=payload.get("keyframes"),
                 refs=payload.get("refs"))
+            limit = comfy.cli_args.args.h3_adaln_precompute
+            if limit:
+                # Each sampling run rebuilds these conditions. Never share projected rows between patchers or prompts.
+                patcher = self.current_patcher
+                if (patcher is None or not patcher.is_dynamic() or patcher.patches or patcher.weight_wrapper_patches
+                        or patcher.forced_hooks or patcher.hook_patches or kwargs.get("hooks") is not None):
+                    logging.info("MiniMax H3 AdaLN precompute skipped (requires unpatched DynamicVRAM weights)")
+                else:
+                    payload["adaln_precompute"] = comfy.ldm.minimax.model.AdaLNPrecompute(limit)
         out['minimax_payload'] = comfy.conds.CONDConstant(payload)
         return out
 

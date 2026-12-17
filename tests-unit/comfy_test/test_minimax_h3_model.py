@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from comfy.ldm.minimax.model import MiniMaxH3Model, PackedLayout, time_shift_sigma
+from comfy.ldm.minimax.model import AdaLNPrecompute, MiniMaxH3Model, PackedLayout, time_shift_sigma
 from comfy.model_sampling import CONST
 
 
@@ -113,3 +113,55 @@ def test_embed_and_pack_releases_intermediates(conditioning):
     assert torch.equal(slices["video"], outputs["video"])
     assert torch.equal(slices["audio"], outputs["audio"])
     assert torch.equal(slices["text"], context[0])
+
+
+def test_adaln_precompute_matches_live_blocks(monkeypatch):
+    class TestAttention(nn.Module):
+        def forward(self, x, **kwargs):
+            return x * 0.5
+
+    model = MiniMaxH3Model(
+        hidden_size=8, num_layers=2, token_refiner_num_layers=0,
+        num_attention_heads=1, attention_head_dim=8, ffn_hidden_size=8,
+        latents_dim=2, audio_latents_dim=3, text_dim=5,
+        timestep_input_dim=8, time_embed_hidden_size=8, time_embed_dim=8,
+        dtype=torch.float32, device="cpu", operations=nn,
+    )
+    model.requires_grad_(False)
+    model.rope.inv_freq.zero_()
+    groups = []
+    monkeypatch.setattr("comfy.model_prefetch.make_prefetch_queue", lambda roots, *_: groups.append(roots))
+    for block in model.blocks:
+        block.attn = TestAttention()
+        block.mlp = nn.Identity()
+        block.adaln_proj.linear._prefetch = {}  # simulate first-pass pinning on CPU
+    layout = PackedLayout(2, 1, 2, 2, 1, keyframes=[{"resolved_frame_index": 0, "latent": torch.zeros(1, 2, 1, 2, 2)}])
+    payload = {"text_token_tags": torch.tensor([1, 0])}
+    sigmas = torch.tensor([1., .75, .5, .75, 0.])
+    x = torch.randn(layout.seq_len, 8)
+    first = (0., .999)
+    emb = model._time_embedding(first, x.device, x.dtype)
+    cache = AdaLNPrecompute(1)
+    pending = cache.prepare(model, sigmas, first, layout, payload, (12., 3.), emb)
+    assert len(pending) == 2  # exclude the current and terminal points, coalesce duplicates
+    assert not cache.steps
+    first_segments = [(0, 1, 1), (1, 2, 0), (2, 3, 3), (3, 5, 2), (5, 6, 0)]
+    model._run_blocks(x.clone(), emb, first_segments, layout, {}, pending=pending)
+    cache.publish(pending)
+    assert groups[-1] == list(model.blocks)
+
+    sigma = sigmas[1]
+    key = (float(1. - sigma), float(1. - time_shift_sigma(sigma, 12., 3.)), .999)
+    segments = [(0, 1, 1), (1, 2, 0), (2, 3, 6), (3, 5, 5), (5, 6, 0)]
+    expected = model._run_blocks(x.clone(), model._time_embedding(key, x.device, x.dtype), segments, layout, {})
+    rows, compact, future_emb = cache.lookup(key, segments, x.device, x.dtype)
+    for block in model.blocks:
+        monkeypatch.setattr(block.adaln_proj, "forward", lambda *_: pytest.fail("unexpected live AdaLN"))
+    actual = model._run_blocks(x.clone(), future_emb, compact, layout, {}, adaln_rows=rows)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for block, roots in zip(model.blocks, groups[-1]):
+        assert block.adaln_proj not in roots and block.attn in roots and block.mlp in roots
+    assert cache.lookup((key[0] + 1e-7, *key[1:]), segments, x.device, x.dtype)[0] is None
+    assert cache.lookup(key, [(0, 1, 8)], x.device, x.dtype)[0] is None
+    assert cache.lookup(key, segments, x.device, torch.float16)[0] is None
+    assert not AdaLNPrecompute(0).prepare(model, sigmas, first, layout, payload, (12., 3.), emb)
