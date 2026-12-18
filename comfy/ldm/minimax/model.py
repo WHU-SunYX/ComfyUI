@@ -18,6 +18,7 @@ velocity back, so _forward only ever sees the stream's own latent.
 
 import logging
 import math
+from functools import lru_cache
 
 import torch
 import torch.nn as nn
@@ -408,18 +409,51 @@ class TokenRefiner(nn.Module):
         return self.final_norm(x)
 
 
+@lru_cache(maxsize=8)
+def _log_mlp_chunks(tokens, chunk):
+    logging.info("MiniMax H3 DiT MLP tokens=%d chunk_tokens=%d chunks=%d",
+                 tokens, chunk, (tokens + chunk - 1) // chunk)
+
+
 class DiTBlock(nn.Module):
     def __init__(self, hidden, heads, head_dim, ffn, t_dim, eps, qk_eps,
-                 apply_silu=True, adaln_dtype=None, gate_compress=False, dtype=None, device=None, operations=None):
+                 apply_silu=True, adaln_dtype=None, gate_compress=False, dtype=None, device=None, operations=None,
+                 mlp_chunk_tokens=0):
         super().__init__()
         self.norm1 = operations.RMSNorm(hidden, eps=eps, dtype=dtype, device=device)
         self.norm2 = operations.RMSNorm(hidden, eps=eps, dtype=dtype, device=device)
         self.attn = Attention(hidden, heads, head_dim, qk_eps, gate_compress=gate_compress,
                               dtype=dtype, device=device, operations=operations)
         self.mlp = MLP(hidden, ffn, dtype=dtype, device=device, operations=operations)
+        self.mlp_chunk_tokens = mlp_chunk_tokens
         self.adaln_proj = AdalnProj(t_dim, hidden, 6, 3, apply_silu=apply_silu,
                                     dtype=adaln_dtype if adaln_dtype is not None else dtype,
                                     device=device, operations=operations)
+
+    def _run_mlp(self, h, block):
+        chunk = self.mlp_chunk_tokens
+        if not chunk or h.shape[0] <= chunk:
+            return self.mlp(h)
+        if (torch.is_grad_enabled() or torch.is_autocast_enabled() or comfy.model_management.in_training
+                or h.dtype != torch.bfloat16 or not isinstance(self.mlp, MLP)):
+            return self.mlp(h)
+
+        # Avoid repeating a weight transfer or a runtime weight patch for each slice.
+        for layer in (self.mlp.fc1, self.mlp.fc2):
+            if (isinstance(layer.weight, comfy.quant_ops.QuantizedTensor)
+                    or getattr(layer, "weight_lowvram_function", None) is not None or getattr(layer, "weight_function", None)
+                    or (layer.weight.device != h.device and getattr(layer, "_prefetch", None) is None)):
+                if block == 0:
+                    logging.debug("MiniMax H3 DiT MLP chunking skipped (quantized, patched or unprefetched weights)")
+                return self.mlp(h)
+
+        if block == 0:
+            _log_mlp_chunks(h.shape[0], chunk)
+        # h is the private post-norm scratch. The residual and modulation rows stay intact.
+        for start in range(0, h.shape[0], chunk):
+            rows = h[start:start + chunk]
+            rows.copy_(self.mlp(rows))
+        return h
 
     def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None, adaln_rows=None):
         attention = self.attn if attention is None else attention
@@ -435,7 +469,7 @@ class DiTBlock(nn.Module):
             del attended
             h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
         with aimdo_profile.scope("mlp", block):
-            transformed = self.mlp(h)
+            transformed = self._run_mlp(h, block)
         with aimdo_profile.scope("adaln", block):
             x = _mod_gate(x, gate_mlp, transformed, mod_segments)
             del transformed
@@ -665,7 +699,8 @@ class MiniMaxH3Model(nn.Module):
         self.blocks = nn.ModuleList([
             DiTBlock(hidden_size, num_attention_heads, attention_head_dim, ffn_hidden_size,
                      time_embed_dim, norm_eps, qk_norm_eps, **curve, gate_compress=gate_compress,
-                     dtype=dtype, device=device, operations=operations)
+                     dtype=dtype, device=device, operations=operations,
+                     mlp_chunk_tokens=comfy.cli_args.args.h3_mlp_chunk_tokens if audio_latents_dim is not None else 0)
             for _ in range(num_layers)])
         self.final_layer = FinalLayer(hidden_size, time_embed_dim, video_patch_dim, audio_latents_dim,
                                       final_norm_eps, **curve, pdd_steps=pdd_steps, dtype=dtype, device=device, operations=operations)
