@@ -323,10 +323,16 @@ if args.enable_dynamic_vram or (enables_dynamic_vram() and dynamic_vram_supporte
             logging.warning("No working comfy-aimdo install detected. DynamicVRAM support disabled. Falling back to legacy ModelPatcher. VRAM estimates may be unreliable especially on Windows")
 
 
-if args.gds_weight_file:
+if args.gds_weight_file or args.gds_clip_weight_file:
     if not comfy.memory_management.aimdo_enabled or not comfy.model_management.is_nvidia() or sys.platform != "linux":
-        raise SystemExit("--gds-weight-file requires Linux, NVIDIA CUDA and DynamicVRAM.")
-    weight_gds.check_paths(args.gds_weight_file, args.gds_reader_lib, args.gds_double_buffer, args.gds_block_prefetch_mib)
+        raise SystemExit("GDS weight streaming requires Linux, NVIDIA CUDA and DynamicVRAM.")
+    if args.gds_weight_file:
+        weight_gds.check_paths(args.gds_weight_file, args.gds_reader_lib, args.gds_double_buffer, args.gds_block_prefetch_mib)
+    if args.gds_clip_weight_file:
+        weight_gds.check_paths(args.gds_clip_weight_file, args.gds_reader_lib, args.gds_double_buffer,
+                               args.gds_clip_block_prefetch_mib, role="CLIP")
+        if args.gds_weight_file and os.path.samefile(args.gds_weight_file, args.gds_clip_weight_file):
+            raise SystemExit("Use different DiT and CLIP checkpoint files for GDS.")
 
 
 def cuda_malloc_warning():

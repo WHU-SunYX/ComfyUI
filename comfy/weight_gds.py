@@ -24,7 +24,7 @@ def _library_path(library):
     return Path(__file__).with_name("libcomfy_weight_gds.so")
 
 
-def check_paths(weight_file, library, double_buffer, block_prefetch_mib=0):
+def check_paths(weight_file, library, double_buffer, block_prefetch_mib=0, *, role="DiT"):
     if not Path(weight_file).is_file():
         raise SystemExit(f"GDS weight file does not exist: {weight_file}")
     library = _library_path(library)
@@ -39,7 +39,7 @@ def check_paths(weight_file, library, double_buffer, block_prefetch_mib=0):
     logging.info("GDS enabled for %s, double_buffer=%s (CUDA graphs disabled)",
                  os.path.realpath(weight_file), double_buffer)
     if block_prefetch_mib:
-        logging.info("GDS DiT block lookahead enabled with a %d MiB GPU buffer", block_prefetch_mib)
+        logging.info("GDS %s block lookahead enabled with a %d MiB GPU buffer", role, block_prefetch_mib)
 
 
 class _ReadCounts(ctypes.Structure):
@@ -61,7 +61,7 @@ def _bind_prefetch(lib, library):
         copy = lib.comfy_gds_copy_prefetched
         release = lib.comfy_gds_release_prefetch
     except AttributeError as e:
-        raise RuntimeError(f"GDS library has no DiT block prefetch support: {library}. Rebuild it with comfy/build_weight_gds.sh.") from e
+        raise RuntimeError(f"GDS library has no block prefetch support: {library}. Rebuild it with comfy/build_weight_gds.sh.") from e
     allocate.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
     allocate.restype = ctypes.c_int
     prefetch.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PrefetchRange), ctypes.c_size_t,
@@ -190,15 +190,15 @@ class _BlockPrefetch:
                 _bind_prefetch(reader.lib, reader.library)
                 status = reader.lib.comfy_gds_allocate_prefetch(reader.handle, self.capacity, reader.error, len(reader.error))
             if status < 0:
-                raise RuntimeError(f"GDS DiT block buffer setup failed: {reader.error.value.decode(errors='replace')}")
+                raise RuntimeError(f"GDS {reader.role} block buffer setup failed: {reader.error.value.decode(errors='replace')}")
             if status > 0:
                 self.disabled = True
-                logging.warning("GDS %d MiB DiT block buffer unavailable, using demand reads: %s",
-                                self.capacity >> 20, reader.error.value.decode(errors="replace"))
+                logging.warning("GDS %d MiB %s block buffer unavailable, using demand reads: %s",
+                                self.capacity >> 20, reader.role, reader.error.value.decode(errors="replace"))
                 return
             self.allocated = True
             if self.executor is None:
-                self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gds-dit")
+                self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gds-" + reader.role.lower())
         elif device != reader.device:
             raise RuntimeError("GDS block prefetch requires one CUDA device per prompt.")
         if self.segment_bytes:
@@ -244,7 +244,7 @@ class _BlockPrefetch:
             self.buffer_wait_seconds += perf_counter() - start
             status = reader.lib.comfy_gds_prefetch(reader.handle, ranges, len(ranges), ctypes.byref(self.counts), error, len(error))
         if status:
-            raise RuntimeError(f"GDS DiT block prefetch failed for {reader.path}: {error.value.decode(errors='replace')}")
+            raise RuntimeError(f"GDS {reader.role} block prefetch failed for {reader.path}: {error.value.decode(errors='replace')}")
 
     @contextmanager
     def consume(self, block):
@@ -322,7 +322,7 @@ class _BlockPrefetch:
         status = reader.lib.comfy_gds_copy_prefetched(reader.handle, offset, size, address,
                                                      stream.cuda_stream, reader.error, len(reader.error))
         if status:
-            raise RuntimeError(f"GDS DiT block copy failed at offset {info.offset}: {reader.error.value.decode(errors='replace')}")
+            raise RuntimeError(f"GDS {reader.role} block copy failed at offset {info.offset}: {reader.error.value.decode(errors='replace')}")
 
     def finish(self, release_buffer):
         job, self.job = self.job, None
@@ -344,7 +344,7 @@ class _BlockPrefetch:
                 if release_buffer and self.allocated:
                     status = reader.lib.comfy_gds_release_prefetch(reader.handle, reader.error, len(reader.error))
                     if status:
-                        raise RuntimeError(f"GDS DiT block buffer cleanup failed: {reader.error.value.decode(errors='replace')}")
+                        raise RuntimeError(f"GDS {reader.role} block buffer cleanup failed: {reader.error.value.decode(errors='replace')}")
                     self.allocated = False
             self.copy_streams.clear()
             self.reuse_events.clear()
@@ -357,16 +357,21 @@ class _BlockPrefetch:
     def close(self):
         if self.executor is not None:
             self.executor.shutdown(wait=True)
-        if self.block0_calls:
+        if self.reader.role == "CLIP":
+            mib = 1 << 20
+            logging.info("GDS CLIP coverage: block_gds_mib=%.2f outside_queue_gds_mib=%.2f demand_mib=%.2f",
+                         self.block_payload / mib, (self.reader.bytes - self.block_payload) / mib,
+                         (self.reader.bytes - self.bytes_used) / mib)
+        elif self.block0_calls:
             mib = 1 << 20
             logging.info("GDS DiT residency: block0_calls=%d block0_full_hits=%d block0_gds_mib=%.2f "
                          "block0_repeat_gds_mib=%.2f outside_queue_gds_mib=%.2f demand_mib=%.2f",
                          self.block0_calls, self.block0_full_hits, self.block0_payload / mib,
                          self.block0_repeat_payload / mib, (self.reader.bytes - self.block_payload) / mib,
                          (self.reader.bytes - self.bytes_used) / mib)
-        logging.info("GDS block prefetch: buffer_mib=%d queued=%d hit_tensors=%d hit_bytes=%d cufile_reads=%d cufile_bytes=%d "
+        logging.info("%s block prefetch: buffer_mib=%d queued=%d hit_tensors=%d hit_bytes=%d cufile_reads=%d cufile_bytes=%d "
                      "cufile_seconds=%.3f consumer_wait_seconds=%.3f buffer_wait_seconds=%.3f",
-                     self.capacity >> 20 if self.executor is not None else 0,
+                     self.reader.log_prefix, self.capacity >> 20 if self.executor is not None else 0,
                      self.blocks_queued, self.tensors_used, self.bytes_used, self.counts.cufile_reads,
                      self.counts.cufile_bytes, self.counts.cufile_seconds, self.consumer_wait_seconds,
                      self.buffer_wait_seconds)
@@ -394,8 +399,10 @@ def _load_library(library):
 
 
 class _WeightReader:
-    def __init__(self, path, library, double_buffer, block_prefetch_mib=0, *, segment_mib=0):
+    def __init__(self, path, library, double_buffer, block_prefetch_mib=0, *, segment_mib=0, role="DiT"):
         self.path = os.path.realpath(path)
+        self.role = role
+        self.log_prefix = "GDS CLIP" if role == "CLIP" else "GDS"
         self.library = _library_path(library)
         self.double_buffer = double_buffer
         self.handle = None
@@ -461,12 +468,14 @@ class _WeightReader:
             if status:
                 raise RuntimeError(f"GDS copy completion failed for {self.path}: {self.error.value.decode(errors='replace')}")
 
-    def close(self):
+    def close(self, *, raise_errors=False):
         if self.handle is not None:
             try:
-                self.finish()
+                self.finish(release_block_buffer=self.role == "CLIP")
             except RuntimeError:
-                logging.exception("Failed to drain GDS weight copies at prompt teardown")
+                if raise_errors:
+                    raise
+                logging.exception("Failed to drain GDS %s weight copies at teardown", self.role)
             finally:
                 if self.block_prefetch is not None:
                     self.block_prefetch.close()
@@ -475,23 +484,29 @@ class _WeightReader:
                 self.handle = None
         elif self.block_prefetch is not None:
             self.block_prefetch.close()
-        logging.info("GDS weight reads: tensors=%d payload_bytes=%d cufile_reads=%d cufile_bytes=%d eof_host_bytes=%d seconds=%.3f",
-                     self.tensors, self.bytes, self.counts.cufile_reads, self.counts.cufile_bytes,
+        logging.info("%s weight reads: tensors=%d payload_bytes=%d cufile_reads=%d cufile_bytes=%d eof_host_bytes=%d seconds=%.3f",
+                     self.log_prefix, self.tensors, self.bytes, self.counts.cufile_reads, self.counts.cufile_bytes,
                      self.counts.eof_host_bytes, self.seconds)
-        logging.info("GDS weight timing: mode=%s cufile_seconds=%.3f d2d_cuda_seconds=%.3f cuda_waits=%d cuda_wait_seconds=%.3f",
-                     "double-buffer" if self.double_buffer else "sync", self.counts.cufile_seconds,
+        logging.info("%s weight timing: mode=%s cufile_seconds=%.3f d2d_cuda_seconds=%.3f cuda_waits=%d cuda_wait_seconds=%.3f",
+                     self.log_prefix, "double-buffer" if self.double_buffer else "sync", self.counts.cufile_seconds,
                      self.counts.d2d_cuda_seconds, self.counts.cuda_waits, self.counts.cuda_wait_seconds)
 
 
 @contextmanager
-def prompt_reader(weight_file, library, double_buffer=False, block_prefetch_mib=0, *, segment_mib=0):
+def prompt_reader(weight_file, library, double_buffer=False, block_prefetch_mib=0, *, segment_mib=0, role="DiT"):
     if weight_file is None:
         yield
         return
-    reader = _WeightReader(weight_file, library, double_buffer, block_prefetch_mib, segment_mib=segment_mib)
+    reader = _WeightReader(weight_file, library, double_buffer, block_prefetch_mib, segment_mib=segment_mib, role=role)
     token = _reader.set(reader)
+    completed = False
     try:
         yield
+        completed = True
     finally:
         _reader.reset(token)
-        reader.close()
+        # CLIP closes before node cleanup. Surface pending I/O failures here, but
+        # preserve the original exception if the encoder itself already failed.
+        reader.close(raise_errors=completed and role == "CLIP")
+    if role == "CLIP" and not reader.tensors:
+        logging.warning("GDS CLIP read no weights from %s. Check the checkpoint path, file slices and residency.", reader.path)

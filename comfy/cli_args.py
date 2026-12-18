@@ -191,6 +191,8 @@ parser.add_argument("--enable-dynamic-vram", action="store_true", help="Enable d
 parser.add_argument("--fast-disk", action="store_true", help="Force disk-backed dynamic loading and offload over unpinned RAM. Can be faster for users with fast NVME disks.")
 parser.add_argument("--disable-fast-disk", action="store_true", help="Disable disk-backed dynamic loading and offload over unpinned RAM. Overrides --fast-disk.")
 parser.add_argument("--gds-weight-file", metavar="FILE", help="Read eligible DynamicVRAM weights from this safetensors file with GPUDirect Storage on Linux CUDA.")
+parser.add_argument("--gds-clip-weight-file", metavar="FILE", help="Stream eligible MiniMax H3 Qwen3-VL text and vision weights from this safetensors file with GDS during encoding.")
+parser.add_argument("--gds-clip-block-prefetch-mib", type=int, default=0, metavar="MiB", help="GPU buffer for one-block GDS lookahead during H3 CLIP encoding. Zero uses demand reads only.")
 parser.add_argument("--gds-reader-lib", metavar="FILE", help="Path to the native GDS weight reader library.")
 parser.add_argument("--gds-double-buffer", action="store_true", help="Use two GPU staging slots for GDS reads and overlap storage reads with CUDA copies.")
 parser.add_argument("--gds-block-prefetch-mib", type=int, default=0, metavar="MiB", help="GPU buffer size for GDS lookahead of one MiniMax H3 DiT block. Zero disables block prefetch.")
@@ -338,10 +340,15 @@ if args.gds_block_prefetch_segment_mib < 0:
 if args.gds_block_prefetch_segment_mib and not args.gds_block_prefetch_mib:
     parser.error("--gds-block-prefetch-segment-mib requires --gds-block-prefetch-mib")
 
-if args.gds_weight_file:
+if args.gds_clip_block_prefetch_mib < 0:
+    parser.error("--gds-clip-block-prefetch-mib must be non-negative")
+if args.gds_clip_block_prefetch_mib and not args.gds_clip_weight_file:
+    parser.error("--gds-clip-block-prefetch-mib requires --gds-clip-weight-file")
+
+if args.gds_weight_file or args.gds_clip_weight_file:
     args.disable_cuda_graphs = True
 elif args.gds_double_buffer:
-    parser.error("--gds-double-buffer requires --gds-weight-file")
+    parser.error("--gds-double-buffer requires --gds-weight-file or --gds-clip-weight-file")
 
 if args.windows_standalone_build:
     args.auto_launch = True

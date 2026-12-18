@@ -392,3 +392,20 @@ def make_prefetch_queue(queue, device, transformer_options):
     queue = [None] + queue + [None]
     PREFETCH_QUEUES.append(queue)
     return queue
+
+
+def make_clip_prefetch_queue(blocks, device):
+    reader = weight_gds.current_reader()
+    if (reader is None or reader.role != "CLIP" or device.type != "cuda"
+            or reader.block_prefetch is None or reader.block_prefetch.disabled):
+        return None
+    # The vision and language loops are shared by multiple encoders. Only group
+    # modules for a stack with actual file-backed weights from this checkpoint.
+    if not any(hasattr(m, "_v") and not isinstance(m, comfy.ops.WritableWeight)
+               and comfy.memory_management.can_read_weight_group_with_gds((m.weight, m.bias), device)
+               for block in blocks for m in _prefetch_modules(block)):
+        return None
+    queue = make_prefetch_queue(list(blocks), device, {"prefetch_dynamic_vbars": True})
+    if queue is None:
+        logging.warning("GDS CLIP block prefetch requires async offload streams, using demand reads.")
+    return queue

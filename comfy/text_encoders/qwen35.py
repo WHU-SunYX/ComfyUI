@@ -827,12 +827,17 @@ class Qwen35VisionModel(nn.Module):
         cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
         optimized_attention = optimized_attention_for_device(x.device, mask=False, small_input=True)
         deepstack_features = []
+        prefetch_queue = comfy.model_prefetch.make_clip_prefetch_queue(self.blocks, x.device)
         for layer_num, blk in enumerate(self.blocks):
+            if prefetch_queue is not None:
+                comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, blk, gds_block_lookahead=True)
             x = blk(x, cu_seqlens=cu_seqlens, position_embeddings=position_embeddings, optimized_attention=optimized_attention)
             if self.deepstack_merger_list is not None and layer_num in self.deepstack_visual_indexes:
                 deepstack_features.append(self.deepstack_merger_list[self.deepstack_visual_indexes.index(layer_num)](x))
             if premerge is not None and layer_num in premerge:
                 premerge[layer_num] = x
+        if prefetch_queue is not None:
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None)
         merged = self.merger(x)
         if self.deepstack_merger_list is not None:
             return merged, deepstack_features

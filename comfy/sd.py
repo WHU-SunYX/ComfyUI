@@ -1,9 +1,10 @@
 import json
 import torch
+from contextlib import nullcontext
 from enum import Enum
 import logging
 
-from comfy import model_management
+from comfy import model_management, weight_gds
 from comfy.cli_args import args
 from comfy.utils import ProgressBar
 from .ldm.models.autoencoder import AutoencoderKL, AutoencodingEngine
@@ -350,6 +351,14 @@ class CLIP:
             pooled_dict["hooks"] = self.apply_hooks_to_conds
         return pooled_dict
 
+    def _clip_gds_reader(self, device):
+        if (args.gds_clip_weight_file and isinstance(self.cond_stage_model, comfy.text_encoders.minimax.MiniMaxH3TEModel)
+                and self.patcher.is_dynamic() and model_management.is_device_cuda(device)):
+            # Temporarily replace the prompt's DiT reader, including during vision embedding.
+            return weight_gds.prompt_reader(args.gds_clip_weight_file, args.gds_reader_lib, args.gds_double_buffer,
+                                            args.gds_clip_block_prefetch_mib, role="CLIP")
+        return nullcontext()
+
     def _release_host_buffers_after_encode(self):
         patcher = self.patcher
         if (model_management.args.clip_release_host_buffer and patcher.is_dynamic()
@@ -387,7 +396,7 @@ class CLIP:
             if show_pbar:
                 pbar = ProgressBar(len(scheduled_keyframes))
 
-            with model_management.cuda_device_context(device):
+            with model_management.cuda_device_context(device), self._clip_gds_reader(device):
                 for scheduled_opts in scheduled_keyframes:
                     t_range = scheduled_opts[0]
                     # don't bother encoding any conds outside of start_percent and end_percent bounds
@@ -443,7 +452,7 @@ class CLIP:
         device = self.patcher.load_device
         self.cond_stage_model.set_clip_options({"execution_device": device})
 
-        with model_management.cuda_device_context(device):
+        with model_management.cuda_device_context(device), self._clip_gds_reader(device):
             o = self.cond_stage_model.encode_token_weights(tokens)
 
         cond, pooled = o[:2]

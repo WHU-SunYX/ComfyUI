@@ -279,7 +279,16 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
 
         if not isinstance(s, WritableWeight) or s.read_before_write:
             if gds_weights:
-                cast_maybe_lowvram_patch(xfer_source, None, offload_stream, xfer_dest2=xfer_dest)
+                try:
+                    cast_maybe_lowvram_patch(xfer_source, None, offload_stream, xfer_dest2=xfer_dest)
+                except Exception:
+                    # A failed read never publishes the normal transfer state below.
+                    # Queued faults are unpinned by node cleanup after the reader drains.
+                    if return_faulted:
+                        s._prefetch = prefetch
+                    elif signature is not None:
+                        comfy_aimdo.model_vbar.vbar_unpin(s._v)
+                    raise
             else:
                 handle_pin(s, pin, xfer_source, xfer_dest, subset=subset, size=dest_size)
 

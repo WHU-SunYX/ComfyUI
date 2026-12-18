@@ -1064,7 +1064,11 @@ class Llama2_(nn.Module):
             elif intermediate_output < 0:
                 intermediate_output = len(self.layers) + intermediate_output
 
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), x.device, {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars and past_key_values is not None})
+        if past_key_values is None:
+            prefetch_queue = comfy.model_prefetch.make_clip_prefetch_queue(self.layers, x.device)
+        else:
+            prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), x.device, {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars})
+        clip_lookahead = past_key_values is None and prefetch_queue is not None
         next_key_values = list(past_key_values) if past_key_values is not None else []
         for i, layer in enumerate(self.layers):
             if all_intermediate is not None:
@@ -1097,9 +1101,10 @@ class Llama2_(nn.Module):
                 if next_key_values:
                     next_key_values[i] = current_kv
 
+            # For CLIP, defer dtype conversion to each operator as in ordinary encoding.
             comfy.model_prefetch.prefetch_queue_pop(
-                prefetch_queue, x.device, layer, x.dtype, core=core, enable_graph=enable_graph,
-                malloc_scope="block"
+                prefetch_queue, x.device, layer, None if clip_lookahead else x.dtype, core=core,
+                enable_graph=enable_graph, malloc_scope="block", gds_block_lookahead=clip_lookahead
             )
             if fixed_kv:
                 next_key_values[i].advance(seq_len)
