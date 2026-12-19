@@ -204,6 +204,8 @@ parser.add_argument("--assert-graph-breaks", action="store_true", help="Fail on 
 parser.add_argument("--h3-release-fc1-output", action="store_true", help="Release the MiniMax H3 BF16 MLP FC1 output after SwiGLU and before a non-quantized FC2.")
 parser.add_argument("--h3-mlp-chunk-tokens", type=int, default=0, metavar="TOKENS",
                     help="Limit tokens per MLP call in MiniMax H3 BF16 video DiT inference with resident or prefetched weights (0 disables).")
+parser.add_argument("--h3-attn-chunk-heads", type=int, default=0, metavar="HEADS",
+                    help="Group QKV projection and full-sequence attention by head in MiniMax H3 BF16 video DiT inference (0 disables).")
 parser.add_argument("--h3-adaln-precompute", type=int, nargs="?", const=384, default=0, metavar="MiB",
                     help="Precompute MiniMax H3 BF16 video DiT AdaLN rows during the first forward with DynamicVRAM. "
                          "Optional GPU cache limit per conditioning in MiB (384 when enabled, 0 disables).")
@@ -323,6 +325,9 @@ if args.h3_clip_vbar_cap_mib < 0:
 
 if args.h3_mlp_chunk_tokens < 0:
     parser.error("--h3-mlp-chunk-tokens must be non-negative")
+
+if args.h3_attn_chunk_heads < 0:
+    parser.error("--h3-attn-chunk-heads must be non-negative")
 
 if args.h3_adaln_precompute < 0:
     parser.error("--h3-adaln-precompute must be non-negative")

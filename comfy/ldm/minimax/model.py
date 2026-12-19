@@ -18,6 +18,7 @@ velocity back, so _forward only ever sees the stream's own latent.
 
 import logging
 import math
+from contextlib import nullcontext
 from functools import lru_cache
 
 import torch
@@ -166,12 +167,23 @@ def rope_rotation_table(angles, dtype):
     return table.to(dtype)
 
 
+@lru_cache(maxsize=8)
+def _log_attention_chunks(tokens, heads, chunk, skip):
+    if skip:
+        logging.info("MiniMax H3 DiT attention chunking skipped: %s", skip)
+    else:
+        logging.info("MiniMax H3 DiT attention tokens=%d heads=%d chunk_heads=%d chunks=%d",
+                     tokens, heads, chunk, (heads + chunk - 1) // chunk)
+
+
 class Attention(nn.Module):
-    def __init__(self, hidden, heads, head_dim, eps, gate_compress=False, dtype=None, device=None, operations=None):
+    def __init__(self, hidden, heads, head_dim, eps, gate_compress=False, dtype=None, device=None, operations=None,
+                 chunk_heads=0):
         super().__init__()
         self.comfy_attention = ComfyAttention()
         self.heads = heads
         self.head_dim = head_dim
+        self.chunk_heads = chunk_heads
         inner = heads * head_dim
         self.qkv_proj = operations.Linear(hidden, inner * 3, bias=False, dtype=dtype, device=device)
         self.q_norm = operations.RMSNorm(head_dim, eps=eps, dtype=dtype, device=device)
@@ -182,14 +194,42 @@ class Attention(nn.Module):
             # VSA gate, unused by the dense forward; consumed by sparse attention patches
             self.to_gate_compress = operations.Linear(hidden, inner, bias=False, dtype=dtype, device=device)
 
-    def forward(self, x, rope_freqs=None, transformer_options={}):
+    def _chunk_skip_reason(self, x, transformer_options):
+        if self.chunk_heads >= self.heads:
+            return "chunk covers all heads"
+        if (torch.is_grad_enabled() or torch.is_autocast_enabled() or comfy.model_management.in_training
+                or x.dtype != torch.bfloat16):
+            return "requires BF16 inference without autocast"
+        if ("optimized_attention_override" in transformer_options or self.comfy_attention.config is not None
+                or self.comfy_attention.function is not None
+                or transformer_options.get("patches_replace", {}).get("dit")):
+            return "custom attention or block replacement"
+        # Slicing projection weights bypasses the Linear forward. Preserve custom dispatch and hooks.
+        proj = self.qkv_proj
+        if (type(proj) not in (nn.Linear, comfy.ops.disable_weight_init.Linear, comfy.ops.manual_cast.Linear)
+                or proj.bias is not None or proj._forward_hooks or proj._forward_pre_hooks or "forward" in vars(proj)
+                or getattr(proj, "comfy_force_forward", False) or getattr(proj, "_full_precision_mm", False)
+                or getattr(proj, "weight_function", None) or getattr(proj, "bias_function", None)
+                or getattr(proj, "weight_lowvram_function", None) is not None):
+            return "custom or patched QKV projection"
+        if isinstance(proj.weight, comfy.quant_ops.QuantizedTensor) or proj.weight.dtype != torch.bfloat16:
+            return "requires dense BF16 QKV weights"
+        prefetched = getattr(proj, "comfy_cast_weights", False) and getattr(proj, "_prefetch", None) is not None
+        if proj.weight.device != x.device and not prefetched:
+            return "offloaded QKV weights were not prefetched"
+        return None
+
+    def _attend(self, x, heads, rope_freqs, transformer_options, weights=None):
         s = x.shape[0]
-        q, k, v = self.qkv_proj(x).split(self.heads * self.head_dim, dim=-1)
-        v = v.view(s, self.heads, self.head_dim)
+        if weights is None:
+            q, k, v = self.qkv_proj(x).split(heads * self.head_dim, dim=-1)
+        else:
+            q, k, v = (nn.functional.linear(x, weight) for weight in weights)
+        v = v.view(s, heads, self.head_dim)
         if rope_freqs is not None:
             # fused per-head RMSNorm + partial split-half rope, in place on the qkv buffer
-            q = q.view(1, s, self.heads, self.head_dim)
-            k = k.view(1, s, self.heads, self.head_dim)
+            q = q.view(1, s, heads, self.head_dim)
+            k = k.view(1, s, heads, self.head_dim)
             qw = comfy.model_management.cast_to(self.q_norm.weight, device=x.device)
             kw = comfy.model_management.cast_to(self.k_norm.weight, device=x.device)
             rot = rope_freqs.shape[-3] * 2
@@ -202,14 +242,43 @@ class Attention(nn.Module):
             q = q[0]
             k = k[0]
         else:
-            q = self.q_norm(q.view(s, self.heads, self.head_dim))
-            k = self.k_norm(k.view(s, self.heads, self.head_dim))
+            q = self.q_norm(q.view(s, heads, self.head_dim))
+            k = self.k_norm(k.view(s, heads, self.head_dim))
 
         q = AttentionTensorContainer(q.transpose(0, 1).unsqueeze(0))
         k = AttentionTensorContainer(k.transpose(0, 1).unsqueeze(0))
         v = AttentionTensorContainer(v.transpose(0, 1).unsqueeze(0))
-        out = optimized_attention(q, k, v, self.heads, preferred_attention=self.comfy_attention, mask=None, skip_reshape=True, transformer_options=transformer_options)
-        return self.out_proj(out.squeeze(0))
+        out = optimized_attention(q, k, v, heads, preferred_attention=self.comfy_attention, mask=None, skip_reshape=True, transformer_options=transformer_options)
+        return out.squeeze(0)
+
+    def _chunked_attention(self, x, rope_freqs, transformer_options):
+        inner = self.heads * self.head_dim
+        merged = x.new_empty((x.shape[0], inner))
+        proj = self.qkv_proj
+        # Resolve the packed [Q | K | V] weight once, within the block's existing prefetch lifetime.
+        if getattr(proj, "comfy_cast_weights", False):
+            params = comfy.ops.CastBiasWeightContext(proj, x, offloadable=True)
+        else:
+            params = nullcontext((proj.weight, None))
+        with params as (weight, _):
+            wq, wk, wv = weight.split(inner, dim=0)
+            for first in range(0, self.heads, self.chunk_heads):
+                comfy.ops.run_every_op()
+                heads = min(self.chunk_heads, self.heads - first)
+                cols = slice(first * self.head_dim, (first + heads) * self.head_dim)
+                # Every group sees the full sequence. Only its projected channels are temporary.
+                merged[:, cols].copy_(self._attend(x, heads, rope_freqs, transformer_options,
+                                                   (wq[cols], wk[cols], wv[cols])))
+        return merged
+
+    def forward(self, x, rope_freqs=None, transformer_options={}):
+        if self.chunk_heads:
+            skip = self._chunk_skip_reason(x, transformer_options)
+            if transformer_options.get("block_index", 0) == 0:
+                _log_attention_chunks(x.shape[0], self.heads, self.chunk_heads, skip)
+            if skip is None:
+                return self.out_proj(self._chunked_attention(x, rope_freqs, transformer_options))
+        return self.out_proj(self._attend(x, self.heads, rope_freqs, transformer_options))
 
 
 class MLP(nn.Module):
@@ -418,12 +487,12 @@ def _log_mlp_chunks(tokens, chunk):
 class DiTBlock(nn.Module):
     def __init__(self, hidden, heads, head_dim, ffn, t_dim, eps, qk_eps,
                  apply_silu=True, adaln_dtype=None, gate_compress=False, dtype=None, device=None, operations=None,
-                 mlp_chunk_tokens=0):
+                 mlp_chunk_tokens=0, attn_chunk_heads=0):
         super().__init__()
         self.norm1 = operations.RMSNorm(hidden, eps=eps, dtype=dtype, device=device)
         self.norm2 = operations.RMSNorm(hidden, eps=eps, dtype=dtype, device=device)
         self.attn = Attention(hidden, heads, head_dim, qk_eps, gate_compress=gate_compress,
-                              dtype=dtype, device=device, operations=operations)
+                              dtype=dtype, device=device, operations=operations, chunk_heads=attn_chunk_heads)
         self.mlp = MLP(hidden, ffn, dtype=dtype, device=device, operations=operations)
         self.mlp_chunk_tokens = mlp_chunk_tokens
         self.adaln_proj = AdalnProj(t_dim, hidden, 6, 3, apply_silu=apply_silu,
@@ -700,7 +769,8 @@ class MiniMaxH3Model(nn.Module):
             DiTBlock(hidden_size, num_attention_heads, attention_head_dim, ffn_hidden_size,
                      time_embed_dim, norm_eps, qk_norm_eps, **curve, gate_compress=gate_compress,
                      dtype=dtype, device=device, operations=operations,
-                     mlp_chunk_tokens=comfy.cli_args.args.h3_mlp_chunk_tokens if audio_latents_dim is not None else 0)
+                     mlp_chunk_tokens=comfy.cli_args.args.h3_mlp_chunk_tokens if audio_latents_dim is not None else 0,
+                     attn_chunk_heads=comfy.cli_args.args.h3_attn_chunk_heads if audio_latents_dim is not None else 0)
             for _ in range(num_layers)])
         self.final_layer = FinalLayer(hidden_size, time_embed_dim, video_patch_dim, audio_latents_dim,
                                       final_norm_eps, **curve, pdd_steps=pdd_steps, dtype=dtype, device=device, operations=operations)
