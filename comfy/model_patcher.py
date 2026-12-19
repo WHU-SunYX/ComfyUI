@@ -386,6 +386,7 @@ class ModelPatcher:
         self.current_hooks: Optional[comfy.hooks.HookGroup] = None
         self.forced_hooks: Optional[comfy.hooks.HookGroup] = None  # NOTE: only used for CLIP at this time
         self.is_clip = False
+        self.is_vae = False
         self.clip_vbar_cap_mib = 0
         self.hook_mode = comfy.hooks.EnumHookMode.MaxSpeed
 
@@ -502,6 +503,7 @@ class ModelPatcher:
         n.current_hooks = self.current_hooks.clone() if self.current_hooks else self.current_hooks
         n.forced_hooks = self.forced_hooks.clone() if self.forced_hooks else self.forced_hooks
         n.is_clip = self.is_clip
+        n.is_vae = self.is_vae
         n.clip_vbar_cap_mib = self.clip_vbar_cap_mib
         n.hook_mode = self.hook_mode
 
@@ -2000,10 +2002,13 @@ class ModelPatcherDynamic(ModelPatcher):
                 pin_state["hostbufs_initialized"] = True
             pin_state["failed"] = False
             pin_state["active"] = True
-            mark_cold = (self.is_clip and sys.platform == "linux"
-                         and comfy.model_management.args.clip_drop_weight_page_cache)
+            mark_cold = sys.platform == "linux" and (
+                (args.clip_drop_weight_page_cache and self.is_clip)
+                or (args.vae_drop_weight_page_cache and self.is_vae)
+            )
             if mark_cold and not pin_state["mark_weight_reads_cold"]:
-                logging.info("CLIP weight page-cache eviction enabled for %s on %s", self.model.__class__.__name__, self.load_device)
+                logging.info("%s weight page-cache eviction enabled for %s on %s",
+                             "CLIP" if self.is_clip else "VAE", self.model.__class__.__name__, self.load_device)
             pin_state["mark_weight_reads_cold"] = mark_cold
             if vbar is not None:
                 vbar.prioritize()

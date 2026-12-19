@@ -1213,6 +1213,7 @@ class VAE:
         if self.disable_offload:
             mp = comfy.model_patcher.ModelPatcher
         self.patcher = mp(self.first_stage_model, load_device=self.device, offload_device=offload_device, fast_disk=fast_disk)
+        self.patcher.is_vae = True
         self.first_stage_model.current_patcher = self.patcher
 
         m, u = self.first_stage_model.load_state_dict(sd, strict=False, assign=self.patcher.is_dynamic())
