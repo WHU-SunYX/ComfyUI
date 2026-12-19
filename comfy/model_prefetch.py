@@ -111,7 +111,7 @@ def cleanup_malloc_graph():
         MALLOC_GRAPH_ROGUES += graph.rogue_count
         del graph
 
-def pin_modules(comfy_modules, device, dtype=None):
+def pin_modules(comfy_modules, device, dtype=None, *, reuse_cast=False):
     registerable_size = 0
     for s in comfy_modules:
         registerable_size += comfy.memory_management.vram_aligned_size([s.weight, s.bias])
@@ -120,7 +120,8 @@ def pin_modules(comfy_modules, device, dtype=None):
             if lowvram_fn is not None:
                 registerable_size += lowvram_fn.memory_required()
 
-    offload_stream, fully_faulted = comfy.ops.cast_modules_with_vbar(comfy_modules, None, device, None, True, return_faulted=True)
+    offload_stream, fully_faulted = comfy.ops.cast_modules_with_vbar(
+        comfy_modules, None, device, None, True, return_faulted=True, reuse_cast=reuse_cast)
     if not (comfy_modules and comfy_modules[0]._pin_state["fast_disk"]):
         comfy.model_management.ensure_pin_registerable(registerable_size)
     comfy.model_management.sync_stream(device, offload_stream)
@@ -203,6 +204,8 @@ def cleanup_prefetched_modules(module, comfy_modules):
             if first_error is None:
                 first_error = e
         finally:
+            if "aimdo_cast" in prefetch:
+                comfy.model_management.AIMDO_CAST_IN_USE.discard(prefetch["aimdo_cast"][0])
             delattr(s, "_prefetch")
     if getattr(module, "_v_block_faulted", False):
         try:
@@ -256,6 +259,15 @@ def cleanup_prefetch_queues():
         if not isinstance(head, tuple) or len(head) != 2 or not isinstance(head[1], tuple):
             continue
         prefetched_module, comfy_modules = head[1]
+        stream = head[0]
+        if args.gds_reuse_aimdo_cast and stream in comfy.model_management.AIMDO_CAST_IN_USE:
+            # Cancellation skips the normal pop. Order the next write after
+            # any kernels already submitted by the interrupted block.
+            try:
+                stream.wait_stream(comfy.model_management.current_stream(stream.device))
+            except Exception as e:
+                if first_error is None:
+                    first_error = e
         try:
             cleanup_prefetched_modules(prefetched_module, comfy_modules)
         except Exception as e:
@@ -334,12 +346,20 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
 
         # Keep partially pinned groups reachable if pinning raises.
         queue[0] = (None, (module, comfy_modules))
+        reuse_cast = False
         if block_prefetch is not None:
             payload_before = reader.bytes
+            reuse_cast = (args.gds_reuse_aimdo_cast and not block_prefetch.disabled and not enable_graph
+                           and comfy.model_management.is_device_cuda(device)
+                           and any(comfy.memory_management.can_read_weight_group_with_gds((s.weight, s.bias), device)
+                                   for s in comfy_modules if not isinstance(s, comfy.ops.WritableWeight)))
         with block_prefetch.consume(prefetch) if block_prefetch is not None else nullcontext():
-            offload_stream, fully_faulted = pin_modules(comfy_modules, device, dtype)
+            offload_stream, fully_faulted = pin_modules(comfy_modules, device, dtype, reuse_cast=reuse_cast)
         queue[0] = (offload_stream, (module, comfy_modules))
         if block_prefetch is not None:
+            if reuse_cast and "aimdo_cast" in comfy_modules[0]._prefetch:
+                _, size, previous = comfy_modules[0]._prefetch["aimdo_cast"]
+                block_prefetch.record_cast(size, previous)
             # Only the first pop consumes make_prefetch_queue's leading sentinel.
             block_prefetch.record_block(consumed is None, bool(comfy_modules) and fully_faulted, reader.bytes - payload_before)
             if queue[1] is not None:

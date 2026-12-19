@@ -1394,6 +1394,9 @@ stream_counters = {}
 STREAM_CAST_BUFFERS = {}
 LARGEST_CASTED_WEIGHT = (None, 0)
 STREAM_AIMDO_CAST_BUFFERS = {}
+# High water in requested bytes, independent of Aimdo's virtual reservation.
+_aimdo_cast_high_water = {}
+AIMDO_CAST_IN_USE = set()
 LARGEST_AIMDO_CASTED_WEIGHT = (None, 0)
 CROSS_STEP_STATE = weakref.WeakSet()
 
@@ -1442,6 +1445,25 @@ def get_aimdo_cast_buffer(offload_stream, device):
         STREAM_AIMDO_CAST_BUFFERS[offload_stream] = cast_buffer
     return cast_buffer
 
+def get_aimdo_block_stream(device):
+    # GDS reads the next block into its own buffer. Only the transfer into
+    # Aimdo needs to wait for kernels consuming the previous block's views.
+    if NUM_STREAMS == 0 or torch.compiler.is_compiling():
+        return None
+    if device in STREAMS:
+        idle = (s for s in STREAMS[device] if s not in AIMDO_CAST_IN_USE)
+        stream = max(idle, key=lambda s: _aimdo_cast_high_water.get(s, 0), default=None)
+    else:
+        stream = get_offload_stream(device)
+    if stream is not None:
+        stream.wait_stream(current_stream(device))
+    return stream
+
+def record_aimdo_cast(stream, size):
+    previous = _aimdo_cast_high_water.get(stream, 0)
+    _aimdo_cast_high_water[stream] = max(previous, size)
+    return previous
+
 def reset_cast_buffers():
     global LARGEST_CASTED_WEIGHT
     global LARGEST_AIMDO_CASTED_WEIGHT
@@ -1487,6 +1509,8 @@ def reset_cast_buffers():
 
     STREAM_CAST_BUFFERS.clear()
     STREAM_AIMDO_CAST_BUFFERS.clear()
+    _aimdo_cast_high_water.clear()
+    AIMDO_CAST_IN_USE.clear()
     soft_empty_cache()
 
 def new_stream(device):

@@ -141,25 +141,44 @@ def vbar_above_watermark(s):
 
 
 # FIXME: add n=1 cache hit fast path
-def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blocking, return_faulted=False):
+def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blocking, return_faulted=False, *, reuse_cast=False):
     offload_stream = None
     cast_buffer = None
     cast_buffer_offset = 0
+    track_cast = args.gds_reuse_aimdo_cast and comfy.model_management.is_device_cuda(device)
+    local_cast = False
     if return_faulted:
         fully_faulted = all(not getattr(s, param_key + "_function", []) for s in comfy_modules for param_key in ("weight", "bias"))
 
+    def next_stream():
+        nonlocal local_cast
+        stream = comfy.model_management.get_offload_stream(device)
+        if track_cast and stream in comfy.model_management.AIMDO_CAST_IN_USE:
+            # A nested demand cast cannot overwrite views of a still-live block.
+            # Use the existing current-stream, private tensor path for this call.
+            local_cast = True
+            return None
+        return stream
+
     def ensure_offload_stream(module, required_size, check_largest):
-        nonlocal offload_stream
+        nonlocal offload_stream, local_cast
         nonlocal cast_buffer
 
+        if local_cast:
+            return
+        if track_cast and reuse_cast:
+            if offload_stream is None:
+                offload_stream = comfy.model_management.get_aimdo_block_stream(device)
+                local_cast = offload_stream is None
+            return
         if offload_stream is None:
-            offload_stream = comfy.model_management.get_offload_stream(device)
+            offload_stream = next_stream()
         if offload_stream is None or not check_largest or len(comfy_modules) != 1:
             return
 
         current_size = 0 if cast_buffer is None else cast_buffer.size()
         if current_size < required_size and module is comfy.model_management.LARGEST_AIMDO_CASTED_WEIGHT[0]:
-            offload_stream = comfy.model_management.get_offload_stream(device)
+            offload_stream = next_stream()
             cast_buffer = None
         if required_size > comfy.model_management.LARGEST_AIMDO_CASTED_WEIGHT[1]:
             comfy.model_management.LARGEST_AIMDO_CASTED_WEIGHT = (module, required_size)
@@ -320,6 +339,13 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
 
     for group in dropped_groups:
         group._v_weight = None
+    if track_cast and cast_buffer_offset:
+        # Exactly one marker per queue head. Both normal pop and cancellation
+        # clear it in cleanup_prefetched_modules, including a failed unpin.
+        previous = comfy.model_management.record_aimdo_cast(offload_stream, cast_buffer_offset)
+        if return_faulted:
+            comfy.model_management.AIMDO_CAST_IN_USE.add(offload_stream)
+            comfy_modules[0]._prefetch["aimdo_cast"] = (offload_stream, cast_buffer_offset, previous)
     if return_faulted:
         return offload_stream, fully_faulted
     return offload_stream

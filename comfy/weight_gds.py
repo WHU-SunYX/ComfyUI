@@ -150,6 +150,14 @@ class _BlockPrefetch:
         self.block0_full_hits = 0
         self.block0_payload = 0
         self.block0_repeat_payload = 0
+        self.cast_blocks = 0
+        self.cast_fits = 0
+        self.cast_peak = 0
+
+    def record_cast(self, size, previous):
+        self.cast_blocks += 1
+        self.cast_fits += int(size <= previous)
+        self.cast_peak = max(self.cast_peak, size)
 
     def record_block(self, first, full_hit, payload):
         # Consumer payload includes copies from lookahead. Worker reads and
@@ -357,6 +365,9 @@ class _BlockPrefetch:
     def close(self):
         if self.executor is not None:
             self.executor.shutdown(wait=True)
+        if self.cast_blocks:
+            logging.info("GDS %s Aimdo cast reuse: blocks=%d fit_existing=%d max_block_request_mib=%.2f",
+                         self.reader.role, self.cast_blocks, self.cast_fits, self.cast_peak / (1 << 20))
         if self.reader.role == "CLIP":
             mib = 1 << 20
             logging.info("GDS CLIP coverage: block_gds_mib=%.2f outside_queue_gds_mib=%.2f demand_mib=%.2f",

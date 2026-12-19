@@ -197,6 +197,7 @@ parser.add_argument("--gds-reader-lib", metavar="FILE", help="Path to the native
 parser.add_argument("--gds-double-buffer", action="store_true", help="Use two GPU staging slots for GDS reads and overlap storage reads with CUDA copies.")
 parser.add_argument("--gds-block-prefetch-mib", type=int, default=0, metavar="MiB", help="GPU buffer size for GDS lookahead of one MiniMax H3 DiT block. Zero disables block prefetch.")
 parser.add_argument("--gds-block-prefetch-segment-mib", type=int, default=0, metavar="MiB", help="Reuse the GDS block prefetch buffer in segments of this size without increasing its total size. Zero uses whole-block synchronization.")
+parser.add_argument("--gds-reuse-aimdo-cast", action="store_true", help="Prefer the largest idle Aimdo weight transfer/cast buffer for successive H3 GDS blocks (DiT and CLIP). Keeps GDS lookahead separate. Disabled by default.")
 parser.add_argument("--disable-cuda-graphs", action="store_true", help="Disable CUDA graphs.")
 parser.add_argument("--disable-comfy-compiler", action="store_true", help="Disable the Comfy model compiler, including its CUDA graph subfeature.")
 parser.add_argument("--assert-graph-breaks", action="store_true", help="Fail on Comfy model compiler graph breaks.")
@@ -354,6 +355,12 @@ if args.gds_clip_block_prefetch_mib < 0:
     parser.error("--gds-clip-block-prefetch-mib must be non-negative")
 if args.gds_clip_block_prefetch_mib and not args.gds_clip_weight_file:
     parser.error("--gds-clip-block-prefetch-mib requires --gds-clip-weight-file")
+
+if args.gds_reuse_aimdo_cast:
+    if not (args.gds_block_prefetch_mib or args.gds_clip_block_prefetch_mib):
+        parser.error("--gds-reuse-aimdo-cast requires positive --gds-block-prefetch-mib or --gds-clip-block-prefetch-mib")
+    if args.disable_async_offload or (args.async_offload is not None and args.async_offload <= 0):
+        parser.error("--gds-reuse-aimdo-cast requires async offload streams")
 
 if args.gds_dit_weight_file or args.gds_clip_weight_file:
     args.disable_cuda_graphs = True
