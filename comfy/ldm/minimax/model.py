@@ -167,13 +167,31 @@ def rope_rotation_table(angles, dtype):
     return table.to(dtype)
 
 
+def _has_weight_patch(layer):
+    return getattr(layer, "weight_lowvram_function", None) is not None or bool(getattr(layer, "weight_function", None))
+
+
+def _can_resolve_chunk_weight(layer, x):
+    # CastBiasWeightContext must see the same patch path as the native Linear.
+    if type(layer) not in (comfy.ops.disable_weight_init.Linear, comfy.ops.manual_cast.Linear) or not layer.comfy_cast_weights:
+        return False
+    patch = getattr(layer, "weight_lowvram_function", None)
+    if layer.weight.device == x.device:
+        # The conventional patcher works on a private copy of the weight.
+        return patch is None and all(getattr(fn, "is_lowvram_patch", False) for fn in layer.weight_function)
+    # DynamicVRAM can patch a nonresident transfer slice in place.
+    return (hasattr(layer, "_v") and getattr(layer, "_prefetch", None) is not None
+            and not comfy.model_management.is_device_cpu(x.device) and not layer.weight_function
+            and (patch is None or getattr(patch, "is_lowvram_patch", False)))
+
+
 @lru_cache(maxsize=8)
-def _log_attention_chunks(tokens, heads, chunk, skip):
+def _log_attention_chunks(tokens, heads, chunk, skip, patched):
     if skip:
         logging.info("MiniMax H3 DiT attention chunking skipped: %s", skip)
     else:
-        logging.info("MiniMax H3 DiT attention tokens=%d heads=%d chunk_heads=%d chunks=%d",
-                     tokens, heads, chunk, (heads + chunk - 1) // chunk)
+        logging.info("MiniMax H3 DiT attention tokens=%d heads=%d chunk_heads=%d chunks=%d patched=%s",
+                     tokens, heads, chunk, (heads + chunk - 1) // chunk, patched)
 
 
 class Attention(nn.Module):
@@ -209,14 +227,15 @@ class Attention(nn.Module):
         if (type(proj) not in (nn.Linear, comfy.ops.disable_weight_init.Linear, comfy.ops.manual_cast.Linear)
                 or proj.bias is not None or proj._forward_hooks or proj._forward_pre_hooks or "forward" in vars(proj)
                 or getattr(proj, "comfy_force_forward", False) or getattr(proj, "_full_precision_mm", False)
-                or getattr(proj, "weight_function", None) or getattr(proj, "bias_function", None)
-                or getattr(proj, "weight_lowvram_function", None) is not None):
-            return "custom or patched QKV projection"
+                or "forward_comfy_cast_weights" in vars(proj) or getattr(proj, "bias_function", None)):
+            return "custom QKV projection"
         if isinstance(proj.weight, comfy.quant_ops.QuantizedTensor) or proj.weight.dtype != torch.bfloat16:
             return "requires dense BF16 QKV weights"
         prefetched = getattr(proj, "comfy_cast_weights", False) and getattr(proj, "_prefetch", None) is not None
         if proj.weight.device != x.device and not prefetched:
             return "offloaded QKV weights were not prefetched"
+        if _has_weight_patch(proj) and not _can_resolve_chunk_weight(proj, x):
+            return "unsupported QKV weight patch"
         return None
 
     def _attend(self, x, heads, rope_freqs, transformer_options, weights=None):
@@ -253,15 +272,16 @@ class Attention(nn.Module):
 
     def _chunked_attention(self, x, rope_freqs, transformer_options):
         inner = self.heads * self.head_dim
-        merged = x.new_empty((x.shape[0], inner))
         proj = self.qkv_proj
-        # Resolve the packed [Q | K | V] weight once, within the block's existing prefetch lifetime.
+        # Apply LoRA to the packed [Q | K | V] once, before allocating the output
+        # or slicing by head. A resident VBAR hit already includes the patch.
         if getattr(proj, "comfy_cast_weights", False):
             params = comfy.ops.CastBiasWeightContext(proj, x, offloadable=True)
         else:
             params = nullcontext((proj.weight, None))
         with params as (weight, _):
             wq, wk, wv = weight.split(inner, dim=0)
+            merged = x.new_empty((x.shape[0], inner))
             for first in range(0, self.heads, self.chunk_heads):
                 comfy.ops.run_every_op()
                 heads = min(self.chunk_heads, self.heads - first)
@@ -275,7 +295,7 @@ class Attention(nn.Module):
         if self.chunk_heads:
             skip = self._chunk_skip_reason(x, transformer_options)
             if transformer_options.get("block_index", 0) == 0:
-                _log_attention_chunks(x.shape[0], self.heads, self.chunk_heads, skip)
+                _log_attention_chunks(x.shape[0], self.heads, self.chunk_heads, skip, _has_weight_patch(self.qkv_proj))
             if skip is None:
                 return self.out_proj(self._chunked_attention(x, rope_freqs, transformer_options))
         return self.out_proj(self._attend(x, self.heads, rope_freqs, transformer_options))
@@ -307,21 +327,10 @@ class MLP(nn.Module):
         if type(self) is not MLP or self._forward_hooks or self._forward_pre_hooks or "forward" in vars(self):
             return False
         for layer in (self.fc1, self.fc2):
-            if (type(layer) not in (comfy.ops.disable_weight_init.Linear, comfy.ops.manual_cast.Linear)
-                    or not layer.comfy_cast_weights or layer.comfy_force_forward or layer.bias is not None
+            if (not _can_resolve_chunk_weight(layer, h) or layer.comfy_force_forward or layer.bias is not None
                     or layer._forward_hooks or layer._forward_pre_hooks or "forward" in vars(layer)
                     or "forward_comfy_cast_weights" in vars(layer) or getattr(layer, "_full_precision_mm", False)
                     or layer.weight.dtype != h.dtype or layer.bias_function):
-                return False
-            # DynamicVRAM uses a prefetched VBAR slice. The conventional patcher
-            # uses weight_function on a private copy of an on-device weight.
-            patch = getattr(layer, "weight_lowvram_function", None)
-            if layer.weight.device != h.device:
-                if not hasattr(layer, "_v") or comfy.model_management.is_device_cpu(h.device) or layer.weight_function:
-                    return False
-                if patch is not None and not getattr(patch, "is_lowvram_patch", False):
-                    return False
-            elif patch is not None or any(not getattr(fn, "is_lowvram_patch", False) for fn in layer.weight_function):
                 return False
         return True
 
@@ -559,7 +568,7 @@ class DiTBlock(nn.Module):
                 if block == 0:
                     _log_mlp_chunks(h.shape[0], chunk, skip="quantized or unprefetched weights")
                 return self.mlp(h)
-            if getattr(layer, "weight_lowvram_function", None) is not None or getattr(layer, "weight_function", None):
+            if _has_weight_patch(layer):
                 patched = True
 
         if patched and not self.mlp._can_chunk_patched(h):
