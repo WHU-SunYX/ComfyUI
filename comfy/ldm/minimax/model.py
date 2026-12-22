@@ -364,9 +364,47 @@ class AdalnProj(nn.Module):
         self.apply_silu = apply_silu
         self.linear = operations.Linear(t_dim, expand * hidden * modalities, bias=True, dtype=dtype, device=device)
 
-    def project_rows(self, t_emb):
-        x = self.linear(nn.functional.silu(t_emb) if self.apply_silu else t_emb)
+    def project_rows(self, t_emb, params=None):
+        x = nn.functional.silu(t_emb) if self.apply_silu else t_emb
+        if params is None:
+            x = self.linear(x)
+        else:
+            comfy.ops.run_every_op()
+            x = nn.functional.linear(x, *params)
         return x.view(x.shape[0] * self.modalities, self.expand * self.hidden)
+
+    def _can_precompute(self, t_emb, patched):
+        layer = self.linear
+        if type(self) is not AdalnProj or getattr(layer, "_prefetch", None) is None:
+            return False
+        if any(m._forward_hooks or m._forward_pre_hooks or "forward" in vars(m) for m in (self, layer)):
+            return False
+        if not patched:
+            return True
+        bias_patch = getattr(layer, "bias_lowvram_function", None)
+        return (_can_resolve_chunk_weight(layer, t_emb) and not layer.comfy_force_forward
+                and not layer.bias_function and "forward_comfy_cast_weights" not in vars(layer)
+                and not getattr(layer, "_full_precision_mm", False)
+                and not isinstance(layer.weight, comfy.quant_ops.QuantizedTensor)
+                and (bias_patch is None or getattr(bias_patch, "is_lowvram_patch", False)))
+
+    def precompute_rows(self, t_emb, pending, block):
+        layer = self.linear
+        patched = (_has_weight_patch(layer) or getattr(layer, "bias_lowvram_function", None) is not None
+                   or bool(getattr(layer, "bias_function", None)))
+        if not self._can_precompute(t_emb, patched):
+            logging.info("MiniMax H3 AdaLN precompute skipped (unsupported or unprefetched projection at block %d)", block)
+            pending.clear()
+            return None
+
+        # A nonresident LoRA merge can modify the transfer slice in place. Resolve it
+        # once for all steps, including the live step, before the next prefetch pop.
+        with comfy.ops.CastBiasWeightContext(layer, t_emb, offloadable=True) if patched else nullcontext() as params:
+            with comfy.model_prefetch.pause_malloc_graph():
+                for _, table, emb, index in pending.values():
+                    torch.index_select(self.project_rows(emb, params), 0, index, out=table[block])
+            if patched:
+                return self.project_rows(t_emb, params)
 
     def forward(self, t_emb):
         # [M, t_dim] -> expand tensors of [M*modalities, hidden]
@@ -386,14 +424,27 @@ def _segment_times(t_v, t_a, vis_aug, aud_aug):
 class AdaLNPrecompute:
     """Per-conditioning table of the six modulation vectors used by each video DiT block."""
 
-    def __init__(self, limit_mib):
+    def __init__(self, limit_mib, weights_unchanged=None):
         self.limit_mib = limit_mib
+        self.weights_unchanged = weights_unchanged
         self.steps = None
         self.hits = self.misses = 0
+
+    def check_weights(self, model):
+        if self.weights_unchanged is None or self.weights_unchanged(model):
+            return True
+        logging.info("MiniMax H3 AdaLN precompute invalidated (model, patches or hooks changed)")
+        self.steps = {}
+        return False
 
     def prepare(self, model, sigmas, current, layout, payload, shifts, t_emb):
         # Leave lookup disabled until every block has been filled successfully.
         self.steps = {}
+        # The time embedder is normally demand-loaded, independently of the block queue.
+        if any(hasattr(m, "_prefetch") or m._forward_hooks or m._forward_pre_hooks or "forward" in vars(m)
+               for m in model.time_embedder.modules()):
+            logging.info("MiniMax H3 AdaLN precompute skipped (custom or prefetched time embedder)")
+            return
         if not torch.is_tensor(sigmas) or sigmas.ndim != 1 or sigmas.numel() < 3:
             logging.info("MiniMax H3 AdaLN precompute skipped (no multi-step sigma schedule)")
             return
@@ -945,19 +996,17 @@ class MiniMaxH3Model(nn.Module):
         if adaln_rows is not None:
             groups = [tuple(child for child in block.children() if child is not block.adaln_proj) for block in self.blocks]
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(groups, device, transformer_options)
+        patched_blocks = 0
         for i, block in enumerate(self.blocks):
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block",
                                                    gds_block_lookahead=not blocks_replace)
             transformer_options["block_index"] = i
+            rows = adaln_rows[i] if adaln_rows is not None else None
             if pending:
-                # Reuse the same pinned weights as this block's live projection. Never perform a second SSD scan.
-                if getattr(block.adaln_proj.linear, "_prefetch", None) is None:
-                    logging.info("MiniMax H3 AdaLN precompute skipped (block %d was not prefetched)", i)
-                    pending.clear()
-                else:
-                    with comfy.model_prefetch.pause_malloc_graph():
-                        for _, table, emb, index in pending.values():
-                            torch.index_select(block.adaln_proj.project_rows(emb), 0, index, out=table[i])
+                with aimdo_profile.scope("adaln", i):
+                    rows = block.adaln_proj.precompute_rows(t_emb, pending, i)
+                if rows is not None:
+                    patched_blocks += 1
             if ("double_block", i) in blocks_replace:
                 def block_wrap(args):
                     return {"img": block(args["img"], args["t_emb"], args["mod_segments"], args["rope_freqs"],
@@ -966,11 +1015,14 @@ class MiniMaxH3Model(nn.Module):
                     {"img": h, "t_emb": t_emb, "mod_segments": mod_segments, "rope_freqs": rope_freqs,
                      "layout": layout, "transformer_options": transformer_options},
                     {"original_block": block_wrap})["img"]
-            elif adaln_rows is not None:
-                h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options, adaln_rows=adaln_rows[i])
+            elif rows is not None:
+                h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options, adaln_rows=rows)
+                del rows
             else:
                 h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+        if pending:
+            logging.info("MiniMax H3 AdaLN precompute: patched_blocks=%d/%d", patched_blocks, len(self.blocks))
         return h
 
     def forward(self, x, timestep, context, transformer_options={}, minimax_payload=None, denoise_mask=None, audio_denoise_mask=None, **kwargs):
@@ -1102,8 +1154,9 @@ class MiniMaxH3Model(nn.Module):
 
         cache = payload.get("adaln_precompute")
         pending = adaln_rows = t_emb = None
-        if cache is not None:
+        if cache is not None and (cache.steps is None or cache.steps) and cache.check_weights(self):
             if (self.use_adaln_curves or not self.blocks or torch.is_grad_enabled() or torch.is_autocast_enabled()
+                    or comfy.model_management.in_training
                     or device.type != "cuda" or dtype != torch.bfloat16
                     or denoise_mask is not None or audio_denoise_mask is not None
                     or transformer_options.get("patches_replace", {}).get("dit")
@@ -1123,7 +1176,7 @@ class MiniMaxH3Model(nn.Module):
                 pending = cache.prepare(self, transformer_options.get("sample_sigmas"), tuple(unique_t),
                                         layout, payload, (shift_v, shift_a), t_emb)
         h = self._run_blocks(h, t_emb, mod_segments, layout, transformer_options, adaln_rows, pending)
-        if pending:
+        if pending and cache.check_weights(self):
             cache.publish(pending)
 
         # target streams are single contiguous segments (audio then video, last two)

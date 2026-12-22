@@ -20,6 +20,7 @@ import comfy.ldm.hunyuan3dv2_1
 import comfy.ldm.hunyuan3dv2_1.hunyuandit
 import torch
 import logging
+import weakref
 import comfy.ldm.lightricks.av_model
 import comfy.ldm.minimax.model
 import comfy.ldm.minimax.sampling
@@ -95,6 +96,7 @@ import comfy.utils
 import comfy.patcher_extension
 import comfy.conds
 import comfy.ops
+import comfy.weight_adapter
 from enum import Enum
 from . import utils
 import comfy.latent_formats
@@ -2276,6 +2278,37 @@ class MiniMaxH3(BaseModel):
     def process_latent_out(self, latent):
         return super().process_latent_out(self._scale_audio_slice(latent, 1.0 / self.audio_scale()))
 
+    def _adaln_precompute(self, limit, hooks):
+        def static_weights(p):
+            return (p is not None and p.is_dynamic() and not (p.forced_hooks or p.hook_patches or p.current_hooks
+                    or p.weight_wrapper_patches or p.injections))
+
+        patcher = self.current_patcher
+        if hooks is not None or not static_weights(patcher):
+            logging.info("MiniMax H3 AdaLN precompute skipped (requires static DynamicVRAM weights without hooks)")
+            return None
+        for key, patches in patcher.patches.items():
+            if not (key.startswith("diffusion_model.time_embedder.")
+                    or (key.startswith("diffusion_model.blocks.") and ".adaln_proj.linear." in key)):
+                continue
+            for _, adapter, _, _, fn in patches:
+                # Native LoRA files may also carry a fixed additive bias.
+                additive = isinstance(adapter, tuple) and len(adapter) == 2 and adapter[0] == "diff"
+                if fn is not None or (type(adapter) is not comfy.weight_adapter.LoRAAdapter and not additive):
+                    logging.info("MiniMax H3 AdaLN precompute skipped (unsupported weight patch on %s)", key)
+                    return None
+
+        ref = weakref.ref(patcher)
+        version = patcher.patches_uuid
+
+        def weights_unchanged(dit):
+            active = ref()
+            return (static_weights(active) and active.model.current_patcher is active
+                    and active.model.diffusion_model is dit
+                    and active.patches_uuid == version == active.model.current_weight_patches_uuid)
+
+        return comfy.ldm.minimax.model.AdaLNPrecompute(limit, weights_unchanged)
+
     def extra_conds(self, **kwargs):
         out = super().extra_conds(**kwargs)
         cross_attn = kwargs.get("cross_attn", None)
@@ -2323,13 +2356,9 @@ class MiniMaxH3(BaseModel):
                 refs=payload.get("refs"))
             limit = comfy.cli_args.args.h3_adaln_precompute
             if limit:
-                # Each sampling run rebuilds these conditions. Never share projected rows between patchers or prompts.
-                patcher = self.current_patcher
-                if (patcher is None or not patcher.is_dynamic() or patcher.patches or patcher.weight_wrapper_patches
-                        or patcher.forced_hooks or patcher.hook_patches or kwargs.get("hooks") is not None):
-                    logging.info("MiniMax H3 AdaLN precompute skipped (requires unpatched DynamicVRAM weights)")
-                else:
-                    payload["adaln_precompute"] = comfy.ldm.minimax.model.AdaLNPrecompute(limit)
+                cache = self._adaln_precompute(limit, kwargs.get("hooks"))
+                if cache is not None:
+                    payload["adaln_precompute"] = cache
         out['minimax_payload'] = comfy.conds.CONDConstant(payload)
         return out
 
