@@ -10,6 +10,8 @@ from time import perf_counter
 
 import torch
 
+from comfy.cli_args import args
+
 
 _reader = ContextVar("gds_weight_reader", default=None)
 
@@ -39,7 +41,8 @@ def check_paths(weight_file, library, double_buffer, block_prefetch_mib=0, *, ro
     logging.info("GDS enabled for %s, double_buffer=%s (CUDA graphs disabled)",
                  os.path.realpath(weight_file), double_buffer)
     if block_prefetch_mib:
-        logging.info("GDS %s block lookahead enabled with a %d MiB GPU buffer", role, block_prefetch_mib)
+        logging.info("GDS %s block lookahead enabled with a %d MiB GPU buffer, threads=%d io_mib=%d",
+                     role, block_prefetch_mib, args.gds_prefetch_threads, args.gds_prefetch_io_mib)
 
 
 class _ReadCounts(ctypes.Structure):
@@ -72,6 +75,15 @@ def _bind_prefetch(lib, library):
     copy.restype = ctypes.c_int
     release.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
     release.restype = ctypes.c_int
+    if (args.gds_prefetch_threads, args.gds_prefetch_io_mib) != (1, 16):
+        try:
+            configure = lib.comfy_gds_configure_prefetch
+        except AttributeError as e:
+            raise RuntimeError(f"GDS library lacks configurable prefetch: {library}. Rebuild it with comfy/build_weight_gds.sh.") from e
+        configure.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
+        configure.restype = ctypes.c_int
+        return configure
+    return None
 
 
 def _plan_prefetch(slices, capacity, file_size):
@@ -125,6 +137,8 @@ class _BlockPrefetch:
         self.reader = reader
         self.capacity = capacity
         self.segment_bytes = min(segment_bytes, capacity)
+        self.threads = args.gds_prefetch_threads
+        self.io_mib = args.gds_prefetch_io_mib
         self.executor = None
         self.disabled = False
         self.allocated = False
@@ -145,6 +159,7 @@ class _BlockPrefetch:
         self.bytes_used = 0
         self.consumer_wait_seconds = 0.0
         self.buffer_wait_seconds = 0.0
+        self.read_wall_seconds = 0.0
         self.block_payload = 0
         self.block0_calls = 0
         self.block0_full_hits = 0
@@ -195,7 +210,7 @@ class _BlockPrefetch:
         if not self.allocated:
             with torch.cuda.device(device):
                 reader.ensure_open(fd, device)
-                _bind_prefetch(reader.lib, reader.library)
+                configure = _bind_prefetch(reader.lib, reader.library)
                 status = reader.lib.comfy_gds_allocate_prefetch(reader.handle, self.capacity, reader.error, len(reader.error))
             if status < 0:
                 raise RuntimeError(f"GDS {reader.role} block buffer setup failed: {reader.error.value.decode(errors='replace')}")
@@ -205,7 +220,14 @@ class _BlockPrefetch:
                                 self.capacity >> 20, reader.role, reader.error.value.decode(errors="replace"))
                 return
             self.allocated = True
+            if configure is not None:
+                with torch.cuda.device(device):
+                    status = configure(reader.handle, self.threads, min(self.io_mib << 20, self.capacity),
+                                       reader.error, len(reader.error))
+                if status:
+                    raise RuntimeError(f"GDS {reader.role} prefetch setup failed: {reader.error.value.decode(errors='replace')}")
             if self.executor is None:
+                # Serialize buffer reuse. The native reader parallelizes each submission.
                 self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gds-" + reader.role.lower())
         elif device != reader.device:
             raise RuntimeError("GDS block prefetch requires one CUDA device per prompt.")
@@ -250,7 +272,10 @@ class _BlockPrefetch:
             for event in events:
                 event.synchronize()
             self.buffer_wait_seconds += perf_counter() - start
+            # Exclude CUDA reuse waits. cuFile call durations can overlap across threads.
+            start = perf_counter()
             status = reader.lib.comfy_gds_prefetch(reader.handle, ranges, len(ranges), ctypes.byref(self.counts), error, len(error))
+            self.read_wall_seconds += perf_counter() - start
         if status:
             raise RuntimeError(f"GDS {reader.role} block prefetch failed for {reader.path}: {error.value.decode(errors='replace')}")
 
@@ -386,6 +411,11 @@ class _BlockPrefetch:
                      self.blocks_queued, self.tensors_used, self.bytes_used, self.counts.cufile_reads,
                      self.counts.cufile_bytes, self.counts.cufile_seconds, self.consumer_wait_seconds,
                      self.buffer_wait_seconds)
+        if self.read_wall_seconds:
+            logging.info("GDS %s prefetch I/O: threads=%d io_mib=%d read_wall_seconds=%.6f read_GBps=%.3f avg_inflight=%.2f",
+                         self.reader.role, self.threads, self.io_mib, self.read_wall_seconds,
+                         self.counts.cufile_bytes / self.read_wall_seconds / 1e9,
+                         self.counts.cufile_seconds / self.read_wall_seconds)
         if self.segment_bytes:
             logging.info("GDS segmented block prefetch: segment_mib=%d segments_queued=%d",
                          self.segment_bytes >> 20, self.segments_queued)
@@ -516,8 +546,7 @@ def prompt_reader(weight_file, library, double_buffer=False, block_prefetch_mib=
         completed = True
     finally:
         _reader.reset(token)
-        # CLIP closes before node cleanup. Surface pending I/O failures here, but
-        # preserve the original exception if the encoder itself already failed.
-        reader.close(raise_errors=completed and role == "CLIP")
+        # Report unconsumed I/O errors without masking an earlier workflow exception.
+        reader.close(raise_errors=completed)
     if role == "CLIP" and not reader.tensors:
         logging.warning("GDS CLIP read no weights from %s. Check the checkpoint path, file slices and residency.", reader.path)

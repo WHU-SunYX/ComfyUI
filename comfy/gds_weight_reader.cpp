@@ -5,15 +5,21 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <fcntl.h>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
 #include <system_error>
+#include <thread>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -70,6 +76,7 @@ public:
     explicit Reader(bool double_buffer) : slot_count_(double_buffer ? 2 : 1) {}
 
     ~Reader() {
+        pool_.reset();
         drain_after_error();
         if (prefetch_buffer_) {
             cuFileBufDeregister(prefetch_buffer_);
@@ -216,8 +223,24 @@ public:
         prefetch_bytes_ = bytes;
     }
 
+    void configure_prefetch(size_t threads, size_t io_bytes) {
+        if (!prefetch_buffer_ || !threads || threads > 128 || !io_bytes || io_bytes % block_bytes) {
+            throw std::runtime_error("Invalid GDS block prefetch configuration");
+        }
+        std::unique_ptr<PrefetchPool> pool;
+        if (threads > 1) {
+            int device;
+            check_cuda(cudaGetDevice(&device), "get GDS prefetch device");
+            pool = std::make_unique<PrefetchPool>(*this);
+            pool->start(threads - 1, device);
+        }
+        pool_ = std::move(pool);
+        prefetch_io_bytes_ = io_bytes;
+    }
+
     void prefetch(const PrefetchRange *ranges, size_t count, ReadCounts &counts) const {
         const int64_t aligned_end = file_size_ - file_size_ % block_bytes;
+        size_t previous_end = 0;
         for (size_t i = 0; i < count; ++i) {
             const auto &range = ranges[i];
             if (!prefetch_buffer_ || range.file_offset < 0 || range.file_offset > aligned_end ||
@@ -227,8 +250,20 @@ public:
                     range.buffer_offset > prefetch_bytes_ || range.bytes > prefetch_bytes_ - range.buffer_offset) {
                 throw std::runtime_error("GDS block prefetch range is invalid or out of bounds");
             }
+            // Each plan (or individual ring segment) is packed in destination order.
+            if (pool_ && range.buffer_offset < previous_end) {
+                throw std::runtime_error("GDS parallel prefetch destinations overlap or are out of order");
+            }
+            previous_end = range.buffer_offset + range.bytes;
+        }
+        if (pool_ && count && (count > 1 || ranges[0].bytes > prefetch_io_bytes_)) {
+            pool_->run(ranges, count, counts);
+            return;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto &range = ranges[i];
             for (size_t done = 0; done < range.bytes;) {
-                const size_t chunk = std::min(staging_bytes, range.bytes - done);
+                const size_t chunk = std::min(prefetch_io_bytes_, range.bytes - done);
                 read_direct(prefetch_buffer_, range.file_offset + static_cast<int64_t>(done),
                             chunk, range.buffer_offset + done, counts);
                 done += chunk;
@@ -248,6 +283,8 @@ public:
         if (!prefetch_buffer_) {
             return;
         }
+        pool_.reset();
+        prefetch_io_bytes_ = staging_bytes;
         check_cufile(cuFileBufDeregister(prefetch_buffer_), "deregister GDS block buffer");
         auto *buffer = prefetch_buffer_;
         prefetch_buffer_ = nullptr;
@@ -273,6 +310,107 @@ public:
     const ReadCounts &counts() const { return counts_; }
 
 private:
+    // One coordinator per reader submits a whole block or segment at a time.
+    // It participates in I/O and returns only after every helper has drained.
+    struct PrefetchPool {
+        explicit PrefetchPool(const Reader &reader) : reader(reader) {}
+
+        void start(size_t helpers, int device) {
+            workers.reserve(helpers);
+            for (size_t i = 0; i < helpers; ++i) {
+                workers.emplace_back([this, device] {
+                    const auto status = cudaSetDevice(device);
+                    size_t seen = 0;
+                    std::unique_lock<std::mutex> lock(mutex);
+                    for (;;) {
+                        wake.wait(lock, [&] { return stopping || generation != seen; });
+                        if (stopping) {
+                            return;
+                        }
+                        seen = generation;
+                        read_chunks(lock, status);
+                        if (--pending == 0) {
+                            drained.notify_one();
+                        }
+                    }
+                });
+            }
+        }
+
+        ~PrefetchPool() {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                stopping = true;
+            }
+            wake.notify_all();
+            for (auto &worker : workers) {
+                worker.join();
+            }
+        }
+
+        void run(const PrefetchRange *ranges, size_t count, ReadCounts &counts) {
+            std::unique_lock<std::mutex> lock(mutex);
+            cursor = ranges;
+            end = ranges + count;
+            offset = 0;
+            total = {};
+            failure = nullptr;
+            pending = workers.size();
+            ++generation;
+            wake.notify_all();
+            read_chunks(lock, cudaSuccess);
+            drained.wait(lock, [&] { return pending == 0; });
+            cursor = end = nullptr;
+            counts.cufile_reads += total.cufile_reads;
+            counts.cufile_bytes += total.cufile_bytes;
+            counts.cufile_seconds += total.cufile_seconds;
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+        }
+
+        void read_chunks(std::unique_lock<std::mutex> &lock, cudaError_t device_status) {
+            ReadCounts local {};
+            try {
+                check_cuda(device_status, "set GDS prefetch worker device");
+                while (!failure && cursor != end) {
+                    const auto file_offset = cursor->file_offset + static_cast<int64_t>(offset);
+                    const auto buffer_offset = cursor->buffer_offset + offset;
+                    const auto bytes = std::min(reader.prefetch_io_bytes_, cursor->bytes - offset);
+                    offset += bytes;
+                    if (offset == cursor->bytes) {
+                        ++cursor;
+                        offset = 0;
+                    }
+                    lock.unlock();
+                    reader.read_direct(reader.prefetch_buffer_, file_offset, bytes, buffer_offset, local);
+                    lock.lock();
+                }
+            } catch (...) {
+                if (!lock.owns_lock()) {
+                    lock.lock();
+                }
+                if (!failure) {
+                    failure = std::current_exception();
+                }
+            }
+            total.cufile_reads += local.cufile_reads;
+            total.cufile_bytes += local.cufile_bytes;
+            total.cufile_seconds += local.cufile_seconds;
+        }
+
+        const Reader &reader;
+        std::vector<std::thread> workers;
+        std::mutex mutex;
+        std::condition_variable wake, drained;
+        size_t generation = 0, pending = 0;
+        bool stopping = false;
+        const PrefetchRange *cursor = nullptr, *end = nullptr;
+        size_t offset = 0;
+        ReadCounts total {};
+        std::exception_ptr failure;
+    };
+
     void read_direct(void *buffer, int64_t offset, size_t bytes, size_t buffer_offset, ReadCounts &counts) const {
         const auto start = Clock::now();
         const auto got = cuFileRead(handle_, buffer, bytes, offset, static_cast<off_t>(buffer_offset));
@@ -344,6 +482,8 @@ private:
     bool owns_driver_ = false;
     void *prefetch_buffer_ = nullptr;
     size_t prefetch_bytes_ = 0;
+    size_t prefetch_io_bytes_ = staging_bytes;
+    std::unique_ptr<PrefetchPool> pool_;
     std::array<StagingSlot, 2> slots_;
     const size_t slot_count_;
     size_t next_slot_ = 0;
@@ -403,6 +543,17 @@ extern "C" int comfy_gds_allocate_prefetch(void *reader, size_t bytes, char *err
     } catch (const PrefetchUnavailable &e) {
         std::snprintf(error, error_bytes, "%s", e.what());
         return 1;
+    } catch (const std::exception &e) {
+        std::snprintf(error, error_bytes, "%s", e.what());
+        return -1;
+    }
+}
+
+extern "C" int comfy_gds_configure_prefetch(void *reader, size_t threads, size_t io_bytes,
+                                            char *error, size_t error_bytes) {
+    try {
+        static_cast<Reader *>(reader)->configure_prefetch(threads, io_bytes);
+        return 0;
     } catch (const std::exception &e) {
         std::snprintf(error, error_bytes, "%s", e.what());
         return -1;
