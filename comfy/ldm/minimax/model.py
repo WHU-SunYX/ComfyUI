@@ -302,6 +302,48 @@ class MLP(nn.Module):
         del projected
         return self.fc2(activated)
 
+    def _can_chunk_patched(self, h):
+        # Tensor-level GEMMs must not bypass a custom forward or its hooks.
+        if type(self) is not MLP or self._forward_hooks or self._forward_pre_hooks or "forward" in vars(self):
+            return False
+        for layer in (self.fc1, self.fc2):
+            if (type(layer) not in (comfy.ops.disable_weight_init.Linear, comfy.ops.manual_cast.Linear)
+                    or not layer.comfy_cast_weights or layer.comfy_force_forward or layer.bias is not None
+                    or layer._forward_hooks or layer._forward_pre_hooks or "forward" in vars(layer)
+                    or "forward_comfy_cast_weights" in vars(layer) or getattr(layer, "_full_precision_mm", False)
+                    or layer.weight.dtype != h.dtype or layer.bias_function):
+                return False
+            # DynamicVRAM uses a prefetched VBAR slice. The conventional patcher
+            # uses weight_function on a private copy of an on-device weight.
+            patch = getattr(layer, "weight_lowvram_function", None)
+            if layer.weight.device != h.device:
+                if not hasattr(layer, "_v") or comfy.model_management.is_device_cpu(h.device) or layer.weight_function:
+                    return False
+                if patch is not None and not getattr(patch, "is_lowvram_patch", False):
+                    return False
+            elif patch is not None or any(not getattr(fn, "is_lowvram_patch", False) for fn in layer.weight_function):
+                return False
+        return True
+
+    def _chunk_patched(self, h, chunk):
+        # A nonresident LowVramPatch can update its transfer buffer in place.
+        # Resolve once per projection, keeping both views inside this block's prefetch lifetime.
+        with comfy.ops.CastBiasWeightContext(self.fc1, h, offloadable=True) as fc1, \
+                comfy.ops.CastBiasWeightContext(self.fc2, h, offloadable=True) as fc2:
+            for start in range(0, h.shape[0], chunk):
+                comfy.ops.run_every_op()
+                rows = h[start:start + chunk]
+                projected = nn.functional.linear(rows, *fc1)
+                if comfy.cli_args.args.h3_release_fc1_output:
+                    activated = comfy.ops.INPUT_ACT_EAGER["swiglu"](projected)
+                    del projected
+                    rows.copy_(nn.functional.linear(activated, *fc2))
+                    del activated
+                else:
+                    rows.copy_(comfy.ops.linear_input_act_(projected, *fc2, input_act="swiglu"))
+                    del projected
+        return h
+
 
 class AdalnProj(nn.Module):
     def __init__(self, t_dim, hidden, expand, modalities, apply_silu=True,
@@ -479,9 +521,12 @@ class TokenRefiner(nn.Module):
 
 
 @lru_cache(maxsize=8)
-def _log_mlp_chunks(tokens, chunk):
-    logging.info("MiniMax H3 DiT MLP tokens=%d chunk_tokens=%d chunks=%d",
-                 tokens, chunk, (tokens + chunk - 1) // chunk)
+def _log_mlp_chunks(tokens, chunk, patched=False, skip=None):
+    if skip:
+        logging.info("MiniMax H3 DiT MLP chunking skipped: %s", skip)
+    else:
+        logging.info("MiniMax H3 DiT MLP tokens=%d chunk_tokens=%d chunks=%d patched=%s",
+                     tokens, chunk, (tokens + chunk - 1) // chunk, patched)
 
 
 class DiTBlock(nn.Module):
@@ -507,17 +552,25 @@ class DiTBlock(nn.Module):
                 or h.dtype != torch.bfloat16 or not isinstance(self.mlp, MLP)):
             return self.mlp(h)
 
-        # Avoid repeating a weight transfer or a runtime weight patch for each slice.
+        patched = False
         for layer in (self.mlp.fc1, self.mlp.fc2):
             if (isinstance(layer.weight, comfy.quant_ops.QuantizedTensor)
-                    or getattr(layer, "weight_lowvram_function", None) is not None or getattr(layer, "weight_function", None)
                     or (layer.weight.device != h.device and getattr(layer, "_prefetch", None) is None)):
                 if block == 0:
-                    logging.debug("MiniMax H3 DiT MLP chunking skipped (quantized, patched or unprefetched weights)")
+                    _log_mlp_chunks(h.shape[0], chunk, skip="quantized or unprefetched weights")
                 return self.mlp(h)
+            if getattr(layer, "weight_lowvram_function", None) is not None or getattr(layer, "weight_function", None):
+                patched = True
+
+        if patched and not self.mlp._can_chunk_patched(h):
+            if block == 0:
+                _log_mlp_chunks(h.shape[0], chunk, skip="unsupported patched projection or custom forward")
+            return self.mlp(h)
 
         if block == 0:
-            _log_mlp_chunks(h.shape[0], chunk)
+            _log_mlp_chunks(h.shape[0], chunk, patched)
+        if patched:
+            return self.mlp._chunk_patched(h, chunk)
         # h is the private post-norm scratch. The residual and modulation rows stay intact.
         for start in range(0, h.shape[0], chunk):
             rows = h[start:start + chunk]
